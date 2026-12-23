@@ -87,9 +87,6 @@ class WordCopyAccessibilityService : AccessibilityService() {
     companion object {
         const val ACTION_SHOW_BAR = "com.jasper.floatingcopy.ACTION_SHOW_BAR"
         const val EXTRA_PASTE_TEXT = "com.jasper.floatingcopy.EXTRA_PASTE_TEXT"
-        private const val PREFS_NAME = "floatingcopy_prefs"
-        private const val KEY_SYNC_KEY = "sync_key"
-        private const val DEFAULT_SYNC_KEY = "floatingcopy_default_key"
 
         @Volatile var isRunning: Boolean = false
             private set
@@ -139,32 +136,36 @@ class WordCopyAccessibilityService : AccessibilityService() {
             removeSelectionGui()
         }
     }
+    private val clipPollRunnable = Runnable {
+        pollClipboardForNewText(attempt = 0, maxAttempts = 6, preferClipboard = true)
+    }
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         if (suppressNextClipSync) {
             suppressNextClipSync = false
             return@OnPrimaryClipChangedListener
         }
-        handler.removeCallbacksAndMessages("clip_poll")
-        pollClipboardForNewText(attempt = 0, maxAttempts = 6, preferClipboard = true)
-    }
-
-    private fun getSyncKey(): String {
-        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        return prefs.getString(KEY_SYNC_KEY, DEFAULT_SYNC_KEY).orEmpty().ifBlank { DEFAULT_SYNC_KEY }
+        handler.removeCallbacks(clipPollRunnable)
+        handler.post(clipPollRunnable)
     }
 
     private fun restorePinsFromCloud() {
-        val syncKey = getSyncKey()
+        val syncKey = PinStorage.getSyncKey(this)
         Thread {
             try {
                 val remotePins = PinCloudSync.fetchPins(syncKey)
                 if (remotePins.isNotEmpty()) {
+                    val merged = PinStorage.loadPins(this)
+                    val combined = LinkedHashSet<String>()
+                    combined.addAll(remotePins)
+                    combined.addAll(merged)
+                    val finalList = combined.toList()
+                    PinStorage.savePins(this, finalList, syncCloud = false)
                     handler.post {
                         pinnedItems.clear()
-                        pinnedItems.addAll(remotePins)
+                        pinnedItems.addAll(finalList)
                         if (cachedText.isEmpty()) {
-                            cachedText = remotePins.first()
+                            cachedText = finalList.first()
                             lastSyncedClipHash = cachedText.hashCode()
                             barTextBox?.let { box ->
                                 isUpdatingBoxProgrammatically = true
@@ -175,16 +176,6 @@ class WordCopyAccessibilityService : AccessibilityService() {
                         }
                     }
                 }
-            } catch (_: Exception) {
-            }
-        }.start()
-    }
-
-    private fun savePinsToCloud(pins: List<String>) {
-        val syncKey = getSyncKey()
-        Thread {
-            try {
-                PinCloudSync.savePins(syncKey, pins)
             } catch (_: Exception) {
             }
         }.start()
@@ -202,6 +193,9 @@ class WordCopyAccessibilityService : AccessibilityService() {
             }
         }
         lastObservedClipText = readFullClipboardText()
+        val localPins = PinStorage.loadPins(this)
+        pinnedItems.clear()
+        pinnedItems.addAll(localPins)
         restorePinsFromCloud()
     }
 
@@ -250,7 +244,8 @@ class WordCopyAccessibilityService : AccessibilityService() {
                         (event.source?.contentDescription?.toString().orEmpty())
                     ).trim().lowercase()
                 if (label.contains("copy")) {
-                    pollClipboardForNewText(attempt = 0, maxAttempts = 6, preferClipboard = true)
+                    handler.removeCallbacks(clipPollRunnable)
+                    handler.post(clipPollRunnable)
                 }
             }
         }
@@ -268,6 +263,9 @@ class WordCopyAccessibilityService : AccessibilityService() {
             clipboardManager?.removePrimaryClipChangedListener(clipListener)
         } catch (_: Exception) {
         }
+        handler.removeCallbacks(clipPollRunnable)
+        handler.removeCallbacks(selectionDebounceRunnable)
+        handler.removeCallbacks(hideSelectionRunnable)
         handler.removeCallbacksAndMessages(null)
         removeSelectionGui()
         removeMiniIcon()
@@ -408,7 +406,8 @@ class WordCopyAccessibilityService : AccessibilityService() {
                         val target = findSelectableNode(rootInActiveWindow)
                         target?.performAction(AccessibilityNodeInfo.ACTION_COPY)
                         target?.recycle()
-                        pollClipboardForNewText(attempt = 0, maxAttempts = 6, preferClipboard = true)
+                        handler.removeCallbacks(clipPollRunnable)
+                        handler.post(clipPollRunnable)
                         removeSelectionGui()
                     }
                 }
@@ -718,18 +717,29 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
                     .apply { rightMargin = dp(5) }
                 setOnClickListener {
-                    val txt = input.text?.toString()?.trim().orEmpty()
+                    val txt = (input.text?.toString() ?: cachedText).trim()
                     if (txt.isEmpty()) {
                         Toast.makeText(this@WordCopyAccessibilityService, "Box is empty", Toast.LENGTH_SHORT).show()
                         return@setOnClickListener
                     }
-                    pinnedItems.remove(txt)
-                    pinnedItems.add(0, txt)
-                    if (pinnedItems.size > 50) {
-                        pinnedItems.subList(50, pinnedItems.size).clear()
-                    }
-                    savePinsToCloud(pinnedItems.toList())
-                    Toast.makeText(this@WordCopyAccessibilityService, "Pinned & synced", Toast.LENGTH_SHORT).show()
+                    val updated = PinStorage.addPin(this@WordCopyAccessibilityService, txt)
+                    pinnedItems.clear()
+                    pinnedItems.addAll(updated)
+                    val syncKey = PinStorage.getSyncKey(this@WordCopyAccessibilityService)
+                    Thread {
+                        val ok = PinCloudSync.savePins(syncKey, updated.toList())
+                        handler.post {
+                            if (ok) {
+                                Toast.makeText(this@WordCopyAccessibilityService, "Pinned & synced", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(
+                                    this@WordCopyAccessibilityService,
+                                    "Saved local, cloud failed: ${PinCloudSync.lastError}",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    }.start()
                 }
             }
 
