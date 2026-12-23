@@ -1,645 +1,818 @@
 package com.jasper.floatingcopy
 
 import android.accessibilityservice.AccessibilityService
-import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
-import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.abs
-import kotlin.math.max
-import kotlin.math.min
 
-class WordCopyAccessibilityService : AccessibilityService() {
-
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private var windowManager: WindowManager? = null
-
-    private var selectorOverlay: CustomBlueSelectorOverlay? = null
-    private var floatingBarView: View? = null
-    private var miniIconView: View? = null
-
-    private var isSelectorActive = true
-    private var isMinimized = false
-    private var internalBuffer = ""
-    private var selectedWord = ""
-    private var lastFocusedEditable: AccessibilityNodeInfo? = null
-    private var lastTouchX = 0
-    private var lastTouchY = 0
-    private var lastActivePackage = ""
-
-    private var barParams: WindowManager.LayoutParams? = null
-    private var miniParams: WindowManager.LayoutParams? = null
-    private var overlayParams: WindowManager.LayoutParams? = null
-
-    override fun onServiceConnected() {
-        super.onServiceConnected()
-        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        attachSelectorOverlay()
-        attachFloatingBar()
+class ClipboardIconView(context: Context) : View(context) {
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#E6141926")
+        style = Paint.Style.FILL
+    }
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#38BDF8")
+        style = Paint.Style.STROKE
+        strokeWidth = 5f
+    }
+    private val boardPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#F1F5F9")
+        style = Paint.Style.STROKE
+        strokeWidth = 5f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#38BDF8")
+        style = Paint.Style.STROKE
+        strokeWidth = 4.5f
+        strokeCap = Paint.Cap.ROUND
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        event ?: return
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width / 2f
+        val cy = height / 2f
+        val radius = (minOf(width, height) / 2f) - 4f
 
-        event.packageName?.toString()?.let { pkg ->
-            if (pkg.isNotBlank() && pkg != packageName && pkg != lastActivePackage) {
-                lastActivePackage = pkg
-                clearSelectionHighlight()
-            }
-        }
+        canvas.drawCircle(cx, cy, radius, bgPaint)
+        canvas.drawCircle(cx, cy, radius - 2f, ringPaint)
 
-        when (event.eventType) {
-            AccessibilityEvent.TYPE_VIEW_FOCUSED,
-            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
-                val source = event.source ?: return
-                val rect = Rect()
-                source.getBoundsInScreen(rect)
-                if (rect.width() > 0 && rect.height() > 0) {
-                    lastTouchX = rect.centerX()
-                    lastTouchY = rect.centerY()
-                }
-                if (source.isEditable) {
-                    recycleNode(lastFocusedEditable)
-                    lastFocusedEditable = AccessibilityNodeInfo.obtain(source)
-                }
-                if (isSelectorActive && event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
-                    selectWordFromNode(source, lastTouchX, lastTouchY)
-                }
-                recycleNode(source)
-            }
+        val bw = radius * 0.85f
+        val bh = radius * 1.02f
+        val body = RectF(cx - bw / 2f, cy - bh / 2f + 4f, cx + bw / 2f, cy + bh / 2f + 4f)
+        canvas.drawRoundRect(body, 8f, 8f, boardPaint)
 
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-                clearSelectionHighlight()
-            }
-        }
-    }
+        val cw = bw * 0.48f
+        val clip = RectF(cx - cw / 2f, body.top - 9f, cx + cw / 2f, body.top + 8f)
+        canvas.drawRoundRect(clip, 5f, 5f, bgPaint)
+        canvas.drawRoundRect(clip, 5f, 5f, boardPaint)
 
-    override fun onInterrupt() {
-        clearSelectionHighlight()
-    }
-
-    override fun onUnbind(intent: android.content.Intent?): Boolean {
-        teardownAllViews()
-        return super.onUnbind(intent)
-    }
-
-    override fun onDestroy() {
-        teardownAllViews()
-        super.onDestroy()
-    }
-
-    private fun attachSelectorOverlay() {
-        val wm = windowManager ?: return
-        if (selectorOverlay != null) return
-
-        val overlay = CustomBlueSelectorOverlay(this) { newStart, newEnd ->
-            adjustSelectionRange(newStart, newEnd)
-        }
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-        }
-
-        safeAddView(wm, overlay, params)
-        selectorOverlay = overlay
-        overlayParams = params
-    }
-
-    private fun setOverlayHandleDragging(dragging: Boolean) {
-        val wm = windowManager ?: return
-        val overlay = selectorOverlay ?: return
-        val params = overlayParams ?: return
-
-        params.flags = if (dragging) {
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-        } else {
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-        }
-        safeUpdateView(wm, overlay, params)
-    }
-
-    @SuppressLint("ClickableViewAccessibility")
-    private fun attachFloatingBar() {
-        val wm = windowManager ?: return
-        if (floatingBarView != null) return
-
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(12, 8, 12, 8)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E612151C"))
-                cornerRadius = 36f
-                setStroke(2, Color.parseColor("#332196F3"))
-            }
-        }
-
-        val scroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-        }
-
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val statusLabel = TextView(this).apply {
-            text = "BLUE:ON"
-            setTextColor(Color.parseColor("#64B5F6"))
-            textSize = 11f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(10, 0, 12, 0)
-        }
-
-        val btnMode = makePillButton("Mode") {
-            isSelectorActive = !isSelectorActive
-            statusLabel.text = if (isSelectorActive) "BLUE:ON" else "BLUE:OFF"
-            if (!isSelectorActive) clearSelectionHighlight()
-            toast(if (isSelectorActive) "Custom blue selector ON" else "Custom blue selector OFF")
-        }
-
-        val btnGrab = makePillButton("Grab") {
-            val root = rootInActiveWindow
-            if (root != null) {
-                selectWordFromNode(root, lastTouchX, lastTouchY)
-                recycleNode(root)
-            }
-            if (selectedWord.isNotBlank()) {
-                internalBuffer = selectedWord
-                toast("Buffered: $selectedWord")
-            } else {
-                toast("No word under selector")
-            }
-        }
-
-        val btnPaste = makePillButton("Paste") {
-            pasteInternalBuffer()
-        }
-
-        val btnClear = makePillButton("Clear") {
-            internalBuffer = ""
-            selectedWord = ""
-            clearSelectionHighlight()
-            toast("Buffer cleared")
-        }
-
-        val btnSearch = makePillButton("Find") {
-            val target = if (selectedWord.isNotBlank()) selectedWord else internalBuffer
-            if (target.isNotBlank()) {
-                internalBuffer = target
-                toast("Selected for search: $target")
-            } else {
-                toast("Nothing selected")
-            }
-        }
-
-        val btnMin = makePillButton("_") {
-            toggleMinimize(true)
-        }
-
-        val btnClose = makePillButton("X") {
-            clearSelectionHighlight()
-            toggleMinimize(true)
-        }
-
-        row.addView(statusLabel)
-        row.addView(btnMode)
-        row.addView(btnGrab)
-        row.addView(btnPaste)
-        row.addView(btnClear)
-        row.addView(btnSearch)
-        row.addView(btnMin)
-        row.addView(btnClose)
-        scroll.addView(row)
-        container.addView(scroll)
-
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = 24
-            y = 140
-        }
-
-        attachDragListener(container, params)
-        safeAddView(wm, container, params)
-        floatingBarView = container
-        barParams = params
-    }
-
-    @SuppressLint("ClickableViewAccessibility")
-    private fun toggleMinimize(minimize: Boolean) {
-        val wm = windowManager ?: return
-        isMinimized = minimize
-
-        if (minimize) {
-            floatingBarView?.visibility = View.GONE
-            if (miniIconView == null) {
-                val pill = Button(this).apply {
-                    text = "AI"
-                    textSize = 12f
-                    typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(Color.WHITE)
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.OVAL
-                        setColor(Color.parseColor("#D92196F3"))
-                    }
-                }
-                val params = WindowManager.LayoutParams(
-                    128,
-                    128,
-                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                    PixelFormat.TRANSLUCENT
-                ).apply {
-                    gravity = Gravity.TOP or Gravity.START
-                    x = 24
-                    y = 220
-                }
-                attachDragListener(pill, params) {
-                    toggleMinimize(false)
-                }
-                safeAddView(wm, pill, params)
-                miniIconView = pill
-                miniParams = params
-            } else {
-                miniIconView?.visibility = View.VISIBLE
-            }
-        } else {
-            miniIconView?.visibility = View.GONE
-            floatingBarView?.visibility = View.VISIBLE
-        }
-    }
-
-    private fun makePillButton(label: String, onClick: () -> Unit): Button {
-        return Button(this).apply {
-            text = label
-            textSize = 11f
-            isAllCaps = false
-            minWidth = 0
-            minimumWidth = 0
-            minHeight = 0
-            minimumHeight = 0
-            setPadding(18, 10, 18, 10)
-            setTextColor(Color.WHITE)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#26FFFFFF"))
-                cornerRadius = 24f
-            }
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                rightMargin = 8
-            }
-            layoutParams = lp
-            setOnClickListener { onClick() }
-        }
-    }
-
-    @SuppressLint("ClickableViewAccessibility")
-    private fun attachDragListener(
-        view: View,
-        params: WindowManager.LayoutParams,
-        onTap: (() -> Unit)? = null
-    ) {
-        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
-        var startRawX = 0f
-        var startRawY = 0f
-        var startX = 0
-        var startY = 0
-        var moved = false
-
-        view.setOnTouchListener { _, event ->
-            val wm = windowManager ?: return@setOnTouchListener false
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    startRawX = event.rawX
-                    startRawY = event.rawY
-                    startX = params.x
-                    startY = params.y
-                    moved = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.rawX - startRawX).toInt()
-                    val dy = (event.rawY - startRawY).toInt()
-                    if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
-                        moved = true
-                    }
-                    params.x = max(0, startX + dx)
-                    params.y = max(0, startY + dy)
-                    safeUpdateView(wm, view, params)
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved && onTap != null) {
-                        onTap()
-                    }
-                    true
-                }
-                else -> false
-            }
-        }
-    }
-
-    private fun selectWordFromNode(node: AccessibilityNodeInfo, x: Int, y: Int) {
-        val hitBounds = mutableListOf<Rect>()
-        val rawText = findNodeTextAt(node, x, y, hitBounds)
-        if (rawText.isBlank() || hitBounds.isEmpty()) return
-
-        val tokens = rawText.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
-        if (tokens.isEmpty()) return
-
-        val chosen = tokens.first()
-        selectedWord = chosen
-        internalBuffer = chosen
-        selectorOverlay?.setSelection(
-            text = chosen,
-            boxes = hitBounds,
-            onDragStateChange = { dragging -> mainHandler.post { setOverlayHandleDragging(dragging) } }
-        )
-    }
-
-    private fun adjustSelectionRange(startDelta: Int, endDelta: Int) {
-        val root = rootInActiveWindow ?: return
-        val hitBounds = mutableListOf<Rect>()
-        val rawText = findNodeTextAt(root, lastTouchX, lastTouchY, hitBounds)
-        recycleNode(root)
-        if (rawText.isBlank() || hitBounds.isEmpty()) return
-
-        val tokens = rawText.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
-        if (tokens.isEmpty()) return
-
-        val currentIdx = max(0, tokens.indexOf(selectedWord))
-        val newStart = max(0, min(tokens.lastIndex, currentIdx + startDelta))
-        val newEnd = max(newStart, min(tokens.lastIndex, currentIdx + endDelta))
-        val combined = tokens.subList(newStart, newEnd + 1).joinToString(" ")
-
-        selectedWord = combined
-        internalBuffer = combined
-        selectorOverlay?.updateLabel(combined)
-    }
-
-    private fun findNodeTextAt(
-        node: AccessibilityNodeInfo,
-        x: Int,
-        y: Int,
-        outBounds: MutableList<Rect>
-    ): String {
-        val rect = Rect()
-        node.getBoundsInScreen(rect)
-        if (!rect.contains(x, y)) return ""
-
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            val match = findNodeTextAt(child, x, y, outBounds)
-            recycleNode(child)
-            if (match.isNotBlank()) return match
-        }
-
-        val text = node.text?.toString().orEmpty()
-        if (text.isNotBlank()) {
-            outBounds.add(Rect(rect))
-            return text
-        }
-        return ""
-    }
-
-    private fun pasteInternalBuffer() {
-        if (internalBuffer.isBlank()) {
-            toast("Buffer is empty")
-            return
-        }
-        val target = findEditableNode(lastFocusedEditable) ?: findEditableNode(rootInActiveWindow)
-        if (target == null) {
-            toast("Focus an input box first")
-            return
-        }
-        val existing = target.text?.toString().orEmpty()
-        val args = Bundle().apply {
-            putCharSequence(
-                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                if (existing.isBlank()) internalBuffer else "$existing$internalBuffer"
-            )
-        }
-        val ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        if (target !== lastFocusedEditable) recycleNode(target)
-        toast(if (ok) "Pasted from buffer" else "Could not paste into field")
-    }
-
-    private fun findEditableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        node ?: return null
-        if (node.isEditable && node.isFocused) return node
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            val found = findEditableNode(child)
-            if (found != null) {
-                if (found !== child) recycleNode(child)
-                return found
-            }
-            recycleNode(child)
-        }
-        return if (node.isEditable) node else null
-    }
-
-    private fun clearSelectionHighlight() {
-        setOverlayHandleDragging(false)
-        selectorOverlay?.clearSelection()
-    }
-
-    private fun teardownAllViews() {
-        mainHandler.removeCallbacksAndMessages(null)
-        val wm = windowManager ?: return
-        listOf(selectorOverlay, floatingBarView, miniIconView).forEach { view ->
-            if (view != null) {
-                try {
-                    wm.removeViewImmediate(view)
-                } catch (_: Throwable) {
-                    try {
-                        wm.removeView(view)
-                    } catch (_: Throwable) {
-                    }
-                }
-            }
-        }
-        selectorOverlay = null
-        floatingBarView = null
-        miniIconView = null
-        recycleNode(lastFocusedEditable)
-        lastFocusedEditable = null
-    }
-
-    private fun safeAddView(wm: WindowManager, view: View, params: WindowManager.LayoutParams) {
-        try {
-            wm.addView(view, params)
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun safeUpdateView(wm: WindowManager, view: View, params: WindowManager.LayoutParams) {
-        try {
-            wm.updateViewLayout(view, params)
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun recycleNode(node: AccessibilityNodeInfo?) {
-        try {
-            @Suppress("DEPRECATION")
-            node?.recycle()
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun toast(msg: String) {
-        mainHandler.post {
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-        }
+        val left = body.left + 10f
+        val right = body.right - 10f
+        canvas.drawLine(left, body.top + bh * 0.38f, right, body.top + bh * 0.38f, linePaint)
+        canvas.drawLine(left, body.top + bh * 0.58f, right, body.top + bh * 0.58f, linePaint)
+        canvas.drawLine(left, body.top + bh * 0.78f, right - 10f, body.top + bh * 0.78f, linePaint)
     }
 }
 
-class CustomBlueSelectorOverlay(
-    context: Context,
-    private val onRangeAdjust: (startDelta: Int, endDelta: Int) -> Unit
-) : View(context) {
-
-    private val boxes = mutableListOf<Rect>()
-    private var label = ""
-    private var onDragStateChange: ((Boolean) -> Unit)? = null
-    private var draggingStart = false
-    private var draggingEnd = false
-    private var lastRawX = 0f
-
+class BlueWordSelectorOverlay(context: Context) : View(context) {
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#4D2196F3")
+        color = Color.parseColor("#4D38BDF8")
         style = Paint.Style.FILL
     }
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#2196F3")
+        color = Color.parseColor("#38BDF8")
         style = Paint.Style.STROKE
-        strokeWidth = 4f
+        strokeWidth = 3f
     }
     private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#1976D2")
+        color = Color.parseColor("#2563EB")
         style = Paint.Style.FILL
     }
 
-    fun setSelection(text: String, boxes: List<Rect>, onDragStateChange: (Boolean) -> Unit) {
-        this.label = text
-        this.onDragStateChange = onDragStateChange
-        this.boxes.clear()
-        this.boxes.addAll(boxes)
-        visibility = if (this.boxes.isEmpty()) GONE else VISIBLE
-        invalidate()
-    }
+    private var highlightRect: RectF? = null
 
-    fun updateLabel(text: String) {
-        label = text
-        invalidate()
-    }
-
-    fun clearSelection() {
-        label = """
-        boxes.clear()
-        draggingStart = false
-        draggingEnd = false
-        visibility = GONE
+    fun setHighlightBounds(rect: Rect?) {
+        highlightRect = if (rect != null && rect.width() > 0 && rect.height() > 0) {
+            RectF(rect)
+        } else {
+            null
+        }
         invalidate()
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        for (rect in boxes) {
-            canvas.drawRect(rect, fillPaint)
-            canvas.drawRect(rect, borderPaint)
-            canvas.drawCircle(rect.left.toFloat(), rect.top.toFloat(), 16f, handlePaint)
-            canvas.drawCircle(rect.right.toFloat(), rect.bottom.toFloat(), 16f, handlePaint)
+        val r = highlightRect ?: return
+        canvas.drawRoundRect(r, 6f, 6f, fillPaint)
+        canvas.drawRoundRect(r, 6f, 6f, borderPaint)
+        canvas.drawCircle(r.left, r.top, 9f, handlePaint)
+        canvas.drawCircle(r.right, r.bottom, 9f, handlePaint)
+    }
+}
+
+class WordCopyAccessibilityService : AccessibilityService() {
+
+    companion object {
+        const val ACTION_SHOW_BAR = "com.jasper.floatingcopy.ACTION_SHOW_BAR"
+
+        @Volatile var isRunning: Boolean = false
+            private set
+
+        @Volatile private var instance: WordCopyAccessibilityService? = null
+
+        fun requestShowBar() {
+            instance?.showFloatingBar()
         }
     }
 
-    @SuppressLint("ClickableViewAccessibility")
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        val first = boxes.firstOrNull() ?: return false
-        val last = boxes.lastOrNull() ?: return false
+    private val handler = Handler(Looper.getMainLooper())
+    private var windowManager: WindowManager? = null
+    private var clipboardManager: ClipboardManager? = null
 
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                lastRawX = event.rawX
-                draggingStart = hypotDist(event.rawX, event.rawY, first.left.toFloat(), first.top.toFloat()) <= 48f
-                draggingEnd = !draggingStart &&
-                    hypotDist(event.rawX, event.rawY, last.right.toFloat(), last.bottom.toFloat()) <= 48f
-                if (!draggingStart && !draggingEnd) {
-                    onDragStateChange?.invoke(false)
-                    return false
-                }
-                onDragStateChange?.invoke(true)
-                return true
-            }
-            MotionEvent.ACTION_MOVE -> {
-                val dx = event.rawX - lastRawX
-                if (abs(dx) > 60f) {
-                    val step = if (dx > 0) 1 else -1
-                    if (draggingStart) onRangeAdjust(step, 0)
-                    if (draggingEnd) onRangeAdjust(0, step)
-                    lastRawX = event.rawX
-                }
-                return true
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                draggingStart = false
-                draggingEnd = false
-                onDragStateChange?.invoke(false)
-                return true
-            }
-        }
-        return false
+    private var floatingBarView: View? = null
+    private var floatingBarParams: WindowManager.LayoutParams? = null
+    private var barTextBox: EditText? = null
+    private var countLabel: TextView? = null
+    private var cachedText: String = ""
+
+    private var miniIconView: View? = null
+    private var selectionGuiView: View? = null
+    private var blueSelectorView: BlueWordSelectorOverlay? = null
+
+    private var pendingSelectionText: String = ""
+    private var pendingFullNodeText: String = ""
+    private var lastSeenSelectionHash: Int = 0
+    private var lastSyncedClipHash: Int = 0
+    private var suppressNextClipSync: Boolean = false
+    private var isBarFocusable: Boolean = false
+    private var isSelectionGuiVisible: Boolean = false
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        isRunning = true
+        instance = this
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        clipboardManager = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
     }
 
-    private fun hypotDist(x1: Float, y1: Float, x2: Float, y2: Float): Float {
-        val dx = x1 - x2
-        val dy = y1 - y2
-        return kotlin.math.sqrt(dx * dx + dy * dy)
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_SHOW_BAR) {
+            removeMiniIcon()
+            showFloatingBar()
+        }
+        return START_STICKY
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        event ?: return
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED) {
+            val extracted = extractSelectionData(rootInActiveWindow)
+            val selected = extracted.text
+            val full = extracted.fullText
+            if (selected.isNotEmpty()) {
+                val h = selected.hashCode()
+                val isFreshSelection = h != lastSeenSelectionHash || !isSelectionGuiVisible
+                if (isFreshSelection) {
+                    lastSeenSelectionHash = h
+                    pendingSelectionText = selected
+                    pendingFullNodeText = if (full.isNotEmpty()) full else selected
+                    showBlueSelectorOverlay(extracted.bounds)
+                    showSelectionCopyGui()
+                }
+            }
+        }
+    }
+
+    override fun onInterrupt() {
+        setBarFocusable(false)
+        removeBlueSelectorOverlay()
+        removeSelectionCopyGui()
+    }
+
+    override fun onDestroy() {
+        isRunning = false
+        instance = null
+        handler.removeCallbacksAndMessages(null)
+        removeBlueSelectorOverlay()
+        removeSelectionCopyGui()
+        removeMiniIcon()
+        removeFloatingBar()
+        super.onDestroy()
+    }
+
+    private data class SelectionData(
+        val text: String,
+        val fullText: String,
+        val bounds: Rect?
+    )
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun makeRoundedCard(fillHex: String, strokeHex: String, radiusDp: Int, strokeDp: Int = 1): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(Color.parseColor(fillHex))
+            setStroke(dp(strokeDp), Color.parseColor(strokeHex))
+        }
+    }
+
+    private fun makeStyledButton(label: String, bgHex: String, textHex: String = "#FFFFFF"): Button {
+        return Button(this).apply {
+            text = label
+            textSize = 11f
+            isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor(textHex))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor(bgHex))
+            }
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = dp(34)
+            minimumHeight = dp(34)
+        }
+    }
+
+    private fun extractSelectionData(node: AccessibilityNodeInfo?): SelectionData {
+        node ?: return SelectionData("", "", null)
+        val start = node.textSelectionStart
+        val end = node.textSelectionEnd
+        val text = node.text?.toString()
+        if (!text.isNullOrEmpty() && start >= 0 && end > start && end <= text.length) {
+            val slice = text.substring(start, end)
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            node.recycle()
+            return SelectionData(slice, text, rect)
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val found = extractSelectionData(child)
+            if (found.text.isNotEmpty()) {
+                child.recycle()
+                return found
+            }
+            child.recycle()
+        }
+        return SelectionData("", "", null)
+    }
+
+    private fun showBlueSelectorOverlay(bounds: Rect?) {
+        val rect = bounds ?: return
+        if (rect.width() <= 0 || rect.height() <= 0) return
+        handler.post {
+            val wm = windowManager ?: return@post
+            try {
+                if (blueSelectorView == null) {
+                    val params = WindowManager.LayoutParams(
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                        PixelFormat.TRANSLUCENT
+                    ).apply {
+                        gravity = Gravity.TOP or Gravity.START
+                    }
+                    val overlay = BlueWordSelectorOverlay(this)
+                    wm.addView(overlay, params)
+                    blueSelectorView = overlay
+                }
+                blueSelectorView?.setHighlightBounds(rect)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun removeBlueSelectorOverlay() {
+        val view = blueSelectorView ?: return
+        try { windowManager?.removeView(view) } catch (_: Exception) {}
+        finally { blueSelectorView = null }
+    }
+
+    private fun showSelectionCopyGui() {
+        handler.post {
+            val wm = windowManager ?: return@post
+            removeSelectionCopyGui()
+
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = dp(12)
+                y = dp(90)
+            }
+
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = makeRoundedCard("#F20F172A", "#38BDF8", 14, 1)
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                elevation = dp(8).toFloat()
+            }
+
+            val btnCopy = makeStyledButton("COPY", "#2563EB").apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(6) }
+                setOnClickListener {
+                    val live = extractSelectionData(rootInActiveWindow)
+                    val picked = if (live.text.isNotEmpty()) live.text else pendingSelectionText
+                    resetSelectionState()
+                    if (picked.isNotEmpty()) {
+                        cachedText = picked
+                        lastSyncedClipHash = picked.hashCode()
+                        removeMiniIcon()
+                        showFloatingBar()
+                        barTextBox?.setText(picked)
+                        Toast.makeText(this@WordCopyAccessibilityService, "Copied (${picked.length} chars)", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this@WordCopyAccessibilityService, "No selected text found", Toast.LENGTH_SHORT).show()
+                    }
+                    removeBlueSelectorOverlay()
+                    removeSelectionCopyGui()
+                }
+            }
+
+            val btnSelectAll = makeStyledButton("SELECT ALL", "#0F766E").apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(6) }
+                setOnClickListener {
+                    val live = extractSelectionData(rootInActiveWindow)
+                    val allText = when {
+                        live.fullText.isNotEmpty() -> live.fullText
+                        pendingFullNodeText.isNotEmpty() -> pendingFullNodeText
+                        else -> pendingSelectionText
+                    }
+                    resetSelectionState()
+                    if (allText.isNotEmpty()) {
+                        cachedText = allText
+                        lastSyncedClipHash = allText.hashCode()
+                        removeMiniIcon()
+                        showFloatingBar()
+                        barTextBox?.setText(allText)
+                        barTextBox?.selectAll()
+                        Toast.makeText(this@WordCopyAccessibilityService, "Selected all (${allText.length} chars)", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this@WordCopyAccessibilityService, "Nothing to select", Toast.LENGTH_SHORT).show()
+                    }
+                    removeBlueSelectorOverlay()
+                    removeSelectionCopyGui()
+                }
+            }
+
+            val btnClose = makeStyledButton("X", "#DC2626").apply {
+                setOnClickListener {
+                    resetSelectionState()
+                    removeBlueSelectorOverlay()
+                    removeSelectionCopyGui()
+                }
+            }
+
+            box.addView(btnCopy)
+            box.addView(btnSelectAll)
+            box.addView(btnClose)
+
+            try {
+                wm.addView(box, params)
+                selectionGuiView = box
+                isSelectionGuiVisible = true
+                handler.removeCallbacks(hideSelectionRunnable)
+                handler.postDelayed(hideSelectionRunnable, 6000L)
+            } catch (_: Exception) {
+                isSelectionGuiVisible = false
+            }
+        }
+    }
+
+    private fun resetSelectionState() {
+        pendingSelectionText = ""
+        pendingFullNodeText = ""
+        lastSeenSelectionHash = 0
+    }
+
+    private val hideSelectionRunnable = Runnable {
+        removeBlueSelectorOverlay()
+        removeSelectionCopyGui()
+    }
+
+    private fun removeSelectionCopyGui() {
+        val view = selectionGuiView ?: run {
+            isSelectionGuiVisible = false
+            return
+        }
+        handler.removeCallbacks(hideSelectionRunnable)
+        try { windowManager?.removeView(view) } catch (_: Exception) {}
+        finally {
+            selectionGuiView = null
+            isSelectionGuiVisible = false
+        }
+    }
+
+    private fun setBarFocusable(focusable: Boolean) {
+        val view = floatingBarView ?: return
+        val params = floatingBarParams ?: return
+        if (isBarFocusable == focusable) return
+        isBarFocusable = focusable
+        params.flags = if (focusable) {
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+        } else {
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        }
+        try {
+            windowManager?.updateViewLayout(view, params)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun showFloatingBar() {
+        handler.post {
+            removeMiniIcon()
+            if (floatingBarView != null) {
+                barTextBox?.setText(cachedText)
+                return@post
+            }
+
+            val wm = windowManager ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { windowManager = it }
+
+            isBarFocusable = false
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = dp(120)
+            }
+            floatingBarParams = params
+
+            val outer = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), 0, dp(10), 0)
+                setOnTouchListener { _, event ->
+                    if (event.action == MotionEvent.ACTION_OUTSIDE) {
+                        setBarFocusable(false)
+                    }
+                    false
+                }
+            }
+
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = makeRoundedCard("#F00F172A", "#334155", 16, 1)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                elevation = dp(10).toFloat()
+            }
+
+            val header = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, 0, 0, dp(8))
+            }
+
+            val title = TextView(this).apply {
+                text = "FloatingCopy"
+                setTextColor(Color.parseColor("#38BDF8"))
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+
+            val counter = TextView(this).apply {
+                text = "${cachedText.length} chars"
+                setTextColor(Color.parseColor("#94A3B8"))
+                textSize = 11f
+                setPadding(0, 0, dp(10), 0)
+            }
+            countLabel = counter
+
+            header.addView(title)
+            header.addView(counter)
+
+            val input = EditText(this).apply {
+                hint = "Copied text appears here — tap to type..."
+                setText(cachedText)
+                setTextColor(Color.parseColor("#F8FAFC"))
+                setHintTextColor(Color.parseColor("#64748B"))
+                textSize = 12.5f
+                minLines = 2
+                maxLines = 5
+                background = makeRoundedCard("#1E293B", "#475569", 10, 1)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                isFocusableInTouchMode = true
+                setOnTouchListener { v, event ->
+                    if (event.action == MotionEvent.ACTION_DOWN) {
+                        setBarFocusable(true)
+                        v.post {
+                            v.requestFocus()
+                            val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+                            imm.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT)
+                        }
+                    }
+                    false
+                }
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                    override fun afterTextChanged(s: Editable?) {
+                        val content = s?.toString().orEmpty()
+                        cachedText = content
+                        countLabel?.text = "${content.length} chars"
+                    }
+                })
+            }
+            barTextBox = input
+
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(8), 0, 0)
+            }
+
+            val btnPaste = makeStyledButton("PASTE", "#2563EB").apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    rightMargin = dp(5)
+                }
+                setOnClickListener {
+                    setBarFocusable(false)
+                    val textToPaste = input.text?.toString().orEmpty()
+                    if (textToPaste.isEmpty()) {
+                        Toast.makeText(this@WordCopyAccessibilityService, "Box is empty", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    handler.postDelayed({ pasteFromBox(textToPaste) }, 80L)
+                }
+            }
+
+            val btnClear = makeStyledButton("CLR", "#334155").apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(5) }
+                setOnClickListener {
+                    input.setText("")
+                    cachedText = ""
+                    resetSelectionState()
+                    lastSyncedClipHash = 0
+                    Toast.makeText(this@WordCopyAccessibilityService, "Cleared", Toast.LENGTH_SHORT).show()
+                }
+            }
+
+            val btnSearch = makeStyledButton("Search in website", "#0F766E").apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(5) }
+                setOnClickListener {
+                    val query = input.text?.toString()?.trim().orEmpty()
+                    if (query.isEmpty()) {
+                        Toast.makeText(this@WordCopyAccessibilityService, "Box is empty", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    setBarFocusable(false)
+                    val url = "https://www.google.com/search?q=" + Uri.encode(query)
+                    val searchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    try {
+                        startActivity(searchIntent)
+                    } catch (_: Exception) {
+                        Toast.makeText(this@WordCopyAccessibilityService, "No browser found", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+
+            val btnMinimize = makeStyledButton("—", "#475569").apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(5) }
+                setOnClickListener {
+                    setBarFocusable(false)
+                    cachedText = input.text?.toString().orEmpty()
+                    removeFloatingBar()
+                    showMiniIcon()
+                }
+            }
+
+            val btnHide = makeStyledButton("X", "#DC2626").apply {
+                setOnClickListener {
+                    resetSelectionState()
+                    removeBlueSelectorOverlay()
+                    removeSelectionCopyGui()
+                    removeFloatingBar()
+                    removeMiniIcon()
+                }
+            }
+
+            row.addView(btnPaste)
+            row.addView(btnClear)
+            row.addView(btnSearch)
+            row.addView(btnMinimize)
+            row.addView(btnHide)
+
+            card.addView(header)
+            card.addView(input)
+            card.addView(row)
+            outer.addView(card)
+
+            var initialY = 0
+            var touchY = 0f
+            header.setOnTouchListener { _, event ->
+                when (event.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        setBarFocusable(false)
+                        initialY = params.y
+                        touchY = event.rawY
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        params.y = (initialY + (event.rawY - touchY).toInt()).coerceAtLeast(0)
+                        wm.updateViewLayout(outer, params)
+                        true
+                    }
+                    else -> false
+                }
+            }
+
+            try {
+                wm.addView(outer, params)
+                floatingBarView = outer
+            } catch (e: Exception) {
+                Toast.makeText(this, "Overlay failed: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun showMiniIcon() {
+        handler.post {
+            if (miniIconView != null) return@post
+            val wm = windowManager ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { windowManager = it }
+
+            val size = dp(54)
+            val params = WindowManager.LayoutParams(
+                size,
+                size,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.END
+                x = dp(16)
+                y = dp(240)
+            }
+
+            val icon = ClipboardIconView(this).apply {
+                elevation = dp(10).toFloat()
+            }
+
+            var initialX = 0
+            var initialY = 0
+            var touchX = 0f
+            var touchY = 0f
+            var moved = false
+
+            icon.setOnTouchListener { _, event ->
+                when (event.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        initialX = params.x
+                        initialY = params.y
+                        touchX = event.rawX
+                        touchY = event.rawY
+                        moved = false
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = event.rawX - touchX
+                        val dy = event.rawY - touchY
+                        if (abs(dx) > 10 || abs(dy) > 10) moved = true
+                        params.x = (initialX - dx.toInt()).coerceAtLeast(0)
+                        params.y = (initialY + dy.toInt()).coerceAtLeast(0)
+                        wm.updateViewLayout(icon, params)
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (!moved) {
+                            removeMiniIcon()
+                            showFloatingBar()
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
+
+            try {
+                wm.addView(icon, params)
+                miniIconView = icon
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun removeMiniIcon() {
+        val view = miniIconView ?: return
+        try { windowManager?.removeView(view) } catch (_: Exception) {}
+        finally { miniIconView = null }
+    }
+
+    private fun pasteFromBox(textToPaste: String) {
+        val target = findFocusedEditableNode(rootInActiveWindow)
+        if (target == null) {
+            Toast.makeText(this, "Tap inside a text box first", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val existing = target.text?.toString().orEmpty()
+        val combined = if (existing.isEmpty() || existing == target.hintText?.toString()) {
+            textToPaste
+        } else {
+            val start = target.textSelectionStart.coerceIn(0, existing.length)
+            val end = target.textSelectionEnd.coerceIn(start, existing.length)
+            existing.substring(0, start) + textToPaste + existing.substring(end)
+        }
+
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, combined)
+        }
+        val setOk = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+
+        if (setOk) {
+            target.recycle()
+            Toast.makeText(this, "Pasted", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val cm = clipboardManager ?: (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).also { clipboardManager = it }
+        suppressNextClipSync = true
+        lastSyncedClipHash = textToPaste.hashCode()
+        cm.setPrimaryClip(ClipData.newPlainText("box_paste", textToPaste))
+        val pasteOk = target.performAction(AccessibilityNodeInfo.ACTION_PASTE, Bundle())
+        target.recycle()
+
+        Toast.makeText(this, if (pasteOk) "Pasted" else "Target blocked paste", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun findFocusedEditableNode(root: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        root ?: return null
+        if (root.isFocused && root.isEditable) return root
+        for (i in 0 until root.childCount) {
+            val child = root.getChild(i) ?: continue
+            val found = findFocusedEditableNode(child)
+            if (found != null) {
+                if (child != found) child.recycle()
+                return found
+            }
+            child.recycle()
+        }
+        return null
+    }
+
+    private fun removeFloatingBar() {
+        val view = floatingBarView ?: return
+        setBarFocusable(false)
+        try { windowManager?.removeView(view) } catch (_: Exception) {}
+        finally {
+            floatingBarView = null
+            floatingBarParams = null
+            barTextBox = null
+            countLabel = null
+            isBarFocusable = false
+        }
     }
 }
