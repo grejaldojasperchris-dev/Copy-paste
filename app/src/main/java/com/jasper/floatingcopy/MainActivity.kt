@@ -1,6 +1,8 @@
 package com.jasper.floatingcopy
 
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -109,7 +111,7 @@ class MainActivity : AppCompatActivity() {
 
     private val undoTickRunnable = object : Runnable {
         override fun run() {
-            val deleted = pendingDeletedPin ?: return
+            pendingDeletedPin ?: return
             undoRemainingMs -= 100L
             if (undoRemainingMs <= 0L) {
                 clearUndoBanner()
@@ -167,15 +169,7 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "Turn on Accessibility first", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            // Try direct instance first, then broadcast/startService fallback
-            WordCopyAccessibilityService.requestShowBar()
-            val svcIntent = Intent(this, WordCopyAccessibilityService::class.java).apply {
-                action = WordCopyAccessibilityService.ACTION_SHOW_BAR
-            }
-            try {
-                startService(svcIntent)
-            } catch (_: Exception) {
-            }
+            launchFloatingBarWithText(null)
             Toast.makeText(this, "Requesting floating bar...", Toast.LENGTH_SHORT).show()
         }
         root.addView(btnShowBar)
@@ -219,7 +213,6 @@ class MainActivity : AppCompatActivity() {
         addRow.addView(btnAddPin)
         root.addView(addRow)
 
-        // Undo banner with 50-second countdown
         val banner = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg("#172554", "#38BDF8", 12)
@@ -266,7 +259,6 @@ class MainActivity : AppCompatActivity() {
         undoBanner = banner
         root.addView(banner)
 
-        // Big Pinned Textbox container
         pinsContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg("#0F172A", "#334155", 14)
@@ -290,6 +282,36 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         uiHandler.removeCallbacks(undoTickRunnable)
         super.onDestroy()
+    }
+
+    private fun launchFloatingBarWithText(textToPaste: String?) {
+        if (textToPaste != null) {
+            WordCopyAccessibilityService.requestShowBarWithText(textToPaste)
+        } else {
+            WordCopyAccessibilityService.requestShowBar()
+        }
+        val svcIntent = Intent(this, WordCopyAccessibilityService::class.java).apply {
+            action = WordCopyAccessibilityService.ACTION_SHOW_BAR
+            if (textToPaste != null) {
+                putExtra(WordCopyAccessibilityService.EXTRA_PASTE_TEXT, textToPaste)
+            }
+        }
+        try {
+            startService(svcIntent)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun copyPinToClipboardAndGui(word: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("pinned_word", word))
+
+        if (Settings.canDrawOverlays(this)) {
+            launchFloatingBarWithText(word)
+            Toast.makeText(this, "Copied to clipboard & pasted in GUI", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "Copied to clipboard (allow overlay for GUI)", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun isAccessibilityEnabledForApp(): Boolean {
@@ -353,6 +375,21 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            val actions = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+
+            val btnCopy = makeBtn("COPY", "#2563EB").apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(6) }
+                setOnClickListener {
+                    copyPinToClipboardAndGui(word)
+                }
+            }
+
             val line = View(this).apply {
                 setBackgroundColor(Color.parseColor("#38BDF8"))
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(3)).apply {
@@ -392,8 +429,10 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            actions.addView(btnCopy)
+            actions.addView(btnDel)
             top.addView(tv)
-            top.addView(btnDel)
+            top.addView(actions)
             row.addView(top)
             row.addView(line)
             pinsContainer.addView(row)
