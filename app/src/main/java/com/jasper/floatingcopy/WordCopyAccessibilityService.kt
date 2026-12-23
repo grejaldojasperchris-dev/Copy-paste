@@ -44,6 +44,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
 
     private var selectionGuiView: View? = null
     private var lastSelectedText: String = ""
+    private var lastEventText: String = ""
 
     private var pendingChunks: ArrayDeque<String> = ArrayDeque()
     private var isPasting = false
@@ -63,9 +64,16 @@ class WordCopyAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event ?: return
         if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED) {
-            val selected = extractSelectedText(rootInActiveWindow)
-            if (!selected.isNullOrBlank()) {
-                lastSelectedText = selected
+            val eventSlice = event.text?.joinToString(" ")?.trim().orEmpty()
+            val nodeSlice = extractSelectedText(rootInActiveWindow).orEmpty().trim()
+            val picked = when {
+                nodeSlice.isNotEmpty() -> nodeSlice
+                eventSlice.isNotEmpty() && eventSlice != lastEventText -> eventSlice
+                else -> ""
+            }
+            if (picked.isNotEmpty()) {
+                lastEventText = eventSlice
+                lastSelectedText = picked
                 showSelectionCopyGui()
             }
         }
@@ -108,8 +116,8 @@ class WordCopyAccessibilityService : AccessibilityService() {
 
     private fun showSelectionCopyGui() {
         handler.post {
-            if (selectionGuiView != null) return@post
             val wm = windowManager ?: return@post
+            removeSelectionCopyGui()
 
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -118,9 +126,9 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply {
-                gravity = Gravity.TOP or Gravity.END
+                gravity = Gravity.TOP or Gravity.START
                 x = 24
-                y = 110
+                y = 240
             }
 
             val box = LinearLayout(this).apply {
@@ -133,15 +141,21 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 text = "COPY"
                 textSize = 11f
                 setOnClickListener {
-                    val textToSave = lastSelectedText.ifBlank { readClipboardText() }
+                    val freshSelection = extractSelectedText(rootInActiveWindow).orEmpty()
+                    val textToSave = when {
+                        freshSelection.isNotBlank() -> freshSelection
+                        lastSelectedText.isNotBlank() -> lastSelectedText
+                        else -> readClipboardText()
+                    }
+
+                    lastSelectedText = ""
+
                     if (textToSave.isNotEmpty()) {
                         showFloatingBar()
-                        val current = barTextBox?.text?.toString().orEmpty()
-                        val joined = if (current.isEmpty()) textToSave else "$current\n$textToSave"
-                        barTextBox?.setText(joined)
+                        barTextBox?.setText(textToSave)
                         Toast.makeText(
                             this@WordCopyAccessibilityService,
-                            "Copied all (${joined.lines().size} lines).",
+                            "Put in box (${textToSave.lines().size} lines).",
                             Toast.LENGTH_SHORT
                         ).show()
                     } else {
@@ -154,7 +168,10 @@ class WordCopyAccessibilityService : AccessibilityService() {
             val btnClose = Button(this).apply {
                 text = "X"
                 textSize = 11f
-                setOnClickListener { removeSelectionCopyGui() }
+                setOnClickListener {
+                    lastSelectedText = ""
+                    removeSelectionCopyGui()
+                }
             }
 
             box.addView(btnCopy)
@@ -194,7 +211,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
                 x = 0
-                y = 180
+                y = 360
             }
 
             val container = LinearLayout(this).apply {
@@ -204,7 +221,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
             }
 
             val input = EditText(this).apply {
-                hint = "Copied text appears here (unlimited)..."
+                hint = "Text from COPY or LOAD appears here..."
                 setTextColor(Color.WHITE)
                 setHintTextColor(Color.LTGRAY)
                 textSize = 12f
@@ -230,7 +247,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
                         input.setText(clip)
                         Toast.makeText(
                             this@WordCopyAccessibilityService,
-                            "Loaded ${clip.lines().size} lines (unlimited).",
+                            "Loaded clipboard (${clip.lines().size} lines).",
                             Toast.LENGTH_SHORT
                         ).show()
                     }
@@ -243,10 +260,10 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 setOnClickListener {
                     val text = input.text?.toString().orEmpty()
                     if (text.isEmpty()) {
-                        Toast.makeText(this@WordCopyAccessibilityService, "Text box is empty.", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this@WordCopyAccessibilityService, "Box is empty.", Toast.LENGTH_SHORT).show()
                         return@setOnClickListener
                     }
-                    startPasteUnlimited(text)
+                    startPasteFromBox(text)
                 }
             }
 
@@ -255,6 +272,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 textSize = 11f
                 setOnClickListener {
                     input.setText("")
+                    lastSelectedText = ""
                     Toast.makeText(this@WordCopyAccessibilityService, "Cleared.", Toast.LENGTH_SHORT).show()
                 }
             }
@@ -305,7 +323,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
         return cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
     }
 
-    private fun startPasteUnlimited(text: String) {
+    private fun startPasteFromBox(text: String) {
         if (isPasting) return
         val allLines = text.split("\n")
         pendingChunks.clear()
@@ -323,7 +341,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
         val chunk = pendingChunks.removeFirstOrNull()
         if (chunk == null) {
             isPasting = false
-            Toast.makeText(this, "Pasted all.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Pasted box text.", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -344,7 +362,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
             handler.postDelayed({ pasteNextPendingChunk() }, 180L)
         } else {
             isPasting = false
-            Toast.makeText(this, "Pasted all.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Pasted box text.", Toast.LENGTH_SHORT).show()
         }
     }
 
