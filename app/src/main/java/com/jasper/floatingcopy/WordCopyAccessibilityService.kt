@@ -17,7 +17,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.Editable
+import android.text.InputType
 import android.text.TextWatcher
+import android.text.method.ScrollingMovementMethod
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -27,6 +29,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -83,6 +86,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
 
     companion object {
         const val ACTION_SHOW_BAR = "com.jasper.floatingcopy.ACTION_SHOW_BAR"
+        const val EXTRA_PASTE_TEXT = "com.jasper.floatingcopy.EXTRA_PASTE_TEXT"
 
         @Volatile var isRunning: Boolean = false
             private set
@@ -91,6 +95,10 @@ class WordCopyAccessibilityService : AccessibilityService() {
 
         fun requestShowBar() {
             instance?.showFloatingBar()
+        }
+
+        fun requestShowBarWithText(text: String) {
+            instance?.setBoxTextUncut(text, showToast = false)
         }
     }
 
@@ -103,6 +111,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
     private var barTextBox: EditText? = null
     private var countLabel: TextView? = null
     private var cachedText: String = ""
+    private var isExpandedBox: Boolean = false
 
     private var miniIconView: View? = null
     private var lastSyncedClipHash: Int = 0
@@ -114,7 +123,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
             suppressNextClipSync = false
             return@OnPrimaryClipChangedListener
         }
-        handler.postDelayed({ syncFromClipboard(forceReplace = false) }, 120L)
+        handler.postDelayed({ syncFromClipboard(forceReplace = false, retries = 2) }, 120L)
     }
 
     override fun onServiceConnected() {
@@ -133,9 +142,18 @@ class WordCopyAccessibilityService : AccessibilityService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         isRunning = true
         instance = this
+        val incomingText = intent?.getStringExtra(EXTRA_PASTE_TEXT)
+        if (!incomingText.isNullOrEmpty()) {
+            suppressNextClipSync = true
+            lastSyncedClipHash = incomingText.hashCode()
+            cachedText = incomingText
+        }
         if (intent?.action == ACTION_SHOW_BAR) {
             removeMiniIcon()
             showFloatingBar()
+            if (!incomingText.isNullOrEmpty()) {
+                setBoxTextUncut(incomingText, showToast = false)
+            }
         }
         return START_STICKY
     }
@@ -148,7 +166,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
                     (event.source?.contentDescription?.toString().orEmpty())
                 ).trim().lowercase()
             if (label.contains("copy")) {
-                handler.postDelayed({ syncFromClipboard(forceReplace = true) }, 140L)
+                handler.postDelayed({ syncFromClipboard(forceReplace = true, retries = 2) }, 160L)
             }
         }
     }
@@ -191,11 +209,35 @@ class WordCopyAccessibilityService : AccessibilityService() {
             cornerRadius = dp(10).toFloat()
             setColor(Color.parseColor(bgHex))
         }
-        setPadding(dp(8), dp(4), dp(8), dp(4))
+        setPadding(dp(9), dp(4), dp(9), dp(4))
         minWidth = 0
         minimumWidth = 0
         minHeight = dp(34)
         minimumHeight = dp(34)
+    }
+
+    private fun setBoxTextUncut(text: String, showToast: Boolean) {
+        cachedText = text
+        lastSyncedClipHash = text.hashCode()
+        handler.post {
+            removeMiniIcon()
+            if (floatingBarView == null) {
+                showFloatingBar()
+            }
+            val box = barTextBox
+            if (box != null) {
+                val editable = box.text
+                if (editable != null) {
+                    editable.replace(0, editable.length, text)
+                } else {
+                    box.setText(text, TextView.BufferType.EDITABLE)
+                }
+                countLabel?.text = "${text.length} chars"
+            }
+            if (showToast) {
+                Toast.makeText(this, "Loaded ${text.length} chars", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun readFullClipboardText(): String {
@@ -205,10 +247,11 @@ class WordCopyAccessibilityService : AccessibilityService() {
             val clip = cm.primaryClip ?: return ""
             val sb = StringBuilder()
             for (i in 0 until clip.itemCount) {
-                val itemText = clip.getItemAt(i)?.coerceToText(this)?.toString().orEmpty()
-                if (itemText.isNotEmpty()) {
+                val item = clip.getItemAt(i) ?: continue
+                val raw = item.text?.toString() ?: item.coerceToText(this)?.toString().orEmpty()
+                if (raw.isNotEmpty()) {
                     if (sb.isNotEmpty()) sb.append('\n')
-                    sb.append(itemText)
+                    sb.append(raw)
                 }
             }
             sb.toString()
@@ -217,21 +260,19 @@ class WordCopyAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun syncFromClipboard(forceReplace: Boolean = false) {
+    private fun syncFromClipboard(forceReplace: Boolean = false, retries: Int = 0) {
         val text = readFullClipboardText()
-        if (text.isEmpty()) return
+        if (text.isEmpty()) {
+            if (retries > 0) {
+                handler.postDelayed({ syncFromClipboard(forceReplace = forceReplace, retries = retries - 1) }, 180L)
+            } else if (forceReplace) {
+                Toast.makeText(this, "Clipboard is empty or blocked", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
         val h = text.hashCode()
         if (!forceReplace && h == lastSyncedClipHash) return
-        lastSyncedClipHash = h
-        cachedText = text
-        handler.post {
-            if (floatingBarView != null) {
-                barTextBox?.setText(text)
-            } else {
-                removeMiniIcon()
-                showFloatingBar()
-            }
-        }
+        setBoxTextUncut(text, showToast = forceReplace)
     }
 
     private fun setBarFocusable(focusable: Boolean) {
@@ -258,7 +299,10 @@ class WordCopyAccessibilityService : AccessibilityService() {
         handler.post {
             removeMiniIcon()
             if (floatingBarView != null) {
-                barTextBox?.setText(cachedText)
+                val box = barTextBox
+                if (box != null && box.text?.toString() != cachedText) {
+                    box.text?.replace(0, box.text.length, cachedText)
+                }
                 return@post
             }
             val wm = windowManager ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { windowManager = it }
@@ -274,7 +318,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
                 x = 0
-                y = dp(120)
+                y = dp(110)
             }
             floatingBarParams = params
 
@@ -289,9 +333,9 @@ class WordCopyAccessibilityService : AccessibilityService() {
 
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                background = makeRoundedCard("#F00F172A", "#334155", 16, 1)
+                background = makeRoundedCard("#F20A1020", "#38BDF8", 18, 1)
                 setPadding(dp(12), dp(10), dp(12), dp(10))
-                elevation = dp(10).toFloat()
+                elevation = dp(12).toFloat()
             }
 
             val header = LinearLayout(this).apply {
@@ -302,7 +346,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
             val title = TextView(this).apply {
                 text = "FloatingCopy"
                 setTextColor(Color.parseColor("#38BDF8"))
-                textSize = 13f
+                textSize = 13.5f
                 typeface = Typeface.DEFAULT_BOLD
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
@@ -310,20 +354,30 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 text = "${cachedText.length} chars"
                 setTextColor(Color.parseColor("#94A3B8"))
                 textSize = 11f
+                setPadding(0, 0, dp(8), 0)
             }
             countLabel = counter
+
+            val btnExpand = makeStyledButton("↕", "#1E293B")
             header.addView(title)
             header.addView(counter)
+            header.addView(btnExpand)
 
             val input = EditText(this).apply {
-                hint = "Copied text appears here — tap to type..."
-                setText(cachedText)
+                hint = "Tap COPY to pull full clipboard text with zero cuts..."
+                setText(cachedText, TextView.BufferType.EDITABLE)
                 setTextColor(Color.parseColor("#F8FAFC"))
                 setHintTextColor(Color.parseColor("#64748B"))
                 textSize = 12.5f
-                minLines = 2
-                maxLines = 5
-                background = makeRoundedCard("#1E293B", "#475569", 10, 1)
+                inputType = InputType.TYPE_CLASS_TEXT or
+                    InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                    InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                setHorizontallyScrolling(false)
+                isVerticalScrollBarEnabled = true
+                movementMethod = ScrollingMovementMethod.getInstance()
+                minLines = 3
+                maxLines = 6
+                background = makeRoundedCard("#131C31", "#334155", 12, 1)
                 setPadding(dp(10), dp(8), dp(10), dp(8))
                 isFocusableInTouchMode = true
                 setOnTouchListener { v, event ->
@@ -349,27 +403,37 @@ class WordCopyAccessibilityService : AccessibilityService() {
             }
             barTextBox = input
 
+            btnExpand.setOnClickListener {
+                isExpandedBox = !isExpandedBox
+                input.maxLines = if (isExpandedBox) 14 else 6
+                input.minLines = if (isExpandedBox) 7 else 3
+                wm.updateViewLayout(outer, params)
+            }
+
+            val rowScroll = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            }
+
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(8), 0, 0)
             }
 
-            val btnCopy = makeStyledButton("COPY", "#1D4ED8").apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { rightMargin = dp(4) }
+            val btnCopy = makeStyledButton("COPY", "#2563EB").apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                    .apply { rightMargin = dp(5) }
                 setOnClickListener {
-                    handler.postDelayed({ syncFromClipboard(forceReplace = true) }, 120L)
+                    syncFromClipboard(forceReplace = true, retries = 3)
                 }
             }
 
             val btnPin = makeStyledButton("PIN", "#0F766E").apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { rightMargin = dp(4) }
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                    .apply { rightMargin = dp(5) }
                 setOnClickListener {
                     val txt = input.text?.toString()?.trim().orEmpty()
                     if (txt.isEmpty()) {
@@ -381,12 +445,9 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 }
             }
 
-            val btnPaste = makeStyledButton("PASTE", "#2563EB").apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    0,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    1f
-                ).apply { rightMargin = dp(4) }
+            val btnPaste = makeStyledButton("PASTE", "#1D4ED8").apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                    .apply { rightMargin = dp(5) }
                 setOnClickListener {
                     setBarFocusable(false)
                     val textToPaste = input.text?.toString().orEmpty()
@@ -396,22 +457,18 @@ class WordCopyAccessibilityService : AccessibilityService() {
             }
 
             val btnClear = makeStyledButton("CLR", "#334155").apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { rightMargin = dp(4) }
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                    .apply { rightMargin = dp(5) }
                 setOnClickListener {
-                    input.setText("")
+                    input.text?.clear()
                     cachedText = ""
                     lastSyncedClipHash = 0
                 }
             }
 
-            val btnSearch = makeStyledButton("Search in website", "#0F766E").apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { rightMargin = dp(4) }
+            val btnSearch = makeStyledButton("Web", "#0F766E").apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                    .apply { rightMargin = dp(5) }
                 setOnClickListener {
                     val query = input.text?.toString()?.trim().orEmpty()
                     if (query.isEmpty()) return@setOnClickListener
@@ -424,23 +481,21 @@ class WordCopyAccessibilityService : AccessibilityService() {
             }
 
             val btnMinimize = makeStyledButton("—", "#475569").apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { rightMargin = dp(4) }
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                    .apply { rightMargin = dp(5) }
                 setOnClickListener {
                     setBarFocusable(false)
                     cachedText = input.text?.toString().orEmpty()
-                    removeFloatingBar()
+               removeFloatingBar()
                     showMiniIcon()
                 }
             }
 
-            val btnHide = makeStyledButton("X", "#DC2626").apply {
-                setOnClickListener {
-                    removeFloatingBar()
-                    removeMiniIcon()
-                }
+            val btnHide = makeStyledButton("X", "#DC2626")
+
+            btnHide.setOnClickListener {
+                removeFloatingBar()
+                removeMiniIcon()
             }
 
             row.addView(btnCopy)
@@ -450,10 +505,11 @@ class WordCopyAccessibilityService : AccessibilityService() {
             row.addView(btnSearch)
             row.addView(btnMinimize)
             row.addView(btnHide)
+            rowScroll.addView(row)
 
             card.addView(header)
             card.addView(input)
-            card.addView(row)
+            card.addView(rowScroll)
             outer.addView(card)
 
             var initialY = 0
@@ -585,6 +641,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
             barTextBox = null
             countLabel = null
             isBarFocusable = false
+            isExpandedBox = false
         }
     }
 }
