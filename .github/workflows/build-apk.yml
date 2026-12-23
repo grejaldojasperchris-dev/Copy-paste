@@ -42,29 +42,69 @@ jobs:
         shell: bash
         run: |
           python3 - <<'EOF'
-          import os, struct, zlib
+          import glob, os, re, struct, zlib
 
           res_root = "app/src/main/res"
-          os.makedirs(f"{res_root}/values", exist_ok=True)
-          os.makedirs(f"{res_root}/mipmap-anydpi-v26", exist_ok=True)
-          os.makedirs(f"{res_root}/mipmap-xxxhdpi", exist_ok=True)
+          for pattern in (
+              f"{res_root}/mipmap-*/ic_launcher*.png",
+              f"{res_root}/mipmap-*/ic_launcher*.webp",
+              f"{res_root}/mipmap-*/ic_launcher*.xml",
+              f"{res_root}/drawable*/ic_launcher*.png",
+              f"{res_root}/drawable*/ic_launcher*.xml",
+          ):
+              for p in glob.glob(pattern):
+                  os.remove(p)
 
-          def make_png(path, size, rgba):
-              r, g, b, a = rgba
-              raw = bytearray()
-              row = bytes([r, g, b, a]) * size
-              for _ in range(size):
-                  raw.append(0)
-                  raw.extend(row)
-              def chunk(tag, data):
-                  return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-              ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
-              idat = zlib.compress(bytes(raw), level=9)
-              png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
-              with open(path, "wb") as f:
-                  f.write(png)
+          for d in ("values", "mipmap-anydpi-v26", "mipmap-xxxhdpi"):
+              os.makedirs(f"{res_root}/{d}", exist_ok=True)
 
-          make_png(f"{res_root}/mipmap-xxxhdpi/ic_launcher_foreground.png", 256, (0x38, 0xBD, 0xF8, 0xFF))
+          size = 256
+          pixels = bytearray(size * size * 4)
+
+          def set_px(x, y, r, g, b, a=255):
+              if 0 <= x < size and 0 <= y < size:
+                  i = (y * size + x) * 4
+                  pixels[i:i+4] = bytes((r, g, b, a))
+
+          def rect_border(x0, y0, x1, y1, t, rgb):
+              for t_i in range(t):
+                  for x in range(x0 + t_i, x1 - t_i):
+                      set_px(x, y0 + t_i, *rgb)
+                      set_px(x, y1 - t_i, *rgb)
+                  for y in range(y0 + t_i, y1 - t_i):
+                      set_px(x0 + t_i, y, *rgb)
+                      set_px(x1 - t_i, y, *rgb)
+
+          # Dark cyber backdrop + neon cyan/magenta frame + inner copy bars
+          for y in range(size):
+              for x in range(size):
+                  set_px(x, y, 0x0B, 0x11, 0x20, 0xFF)
+
+          rect_border(28, 28, 228, 228, 6, (0x38, 0xBD, 0xF8))
+          rect_border(56, 68, 200, 196, 5, (0xE8, 0x79, 0xF9))
+          for y in range(96, 108):
+              for x in range(80, 176):
+                  set_px(x, y, 0xF8, 0xFA, 0xFC)
+          for y in range(126, 136):
+              for x in range(80, 156):
+                  set_px(x, y, 0x38, 0xBD, 0xF8)
+          for y in range(152, 162):
+              for x in range(80, 138):
+                  set_px(x, y, 0xFB, 0x92, 0x3C)
+
+          raw = bytearray()
+          for y in range(size):
+              raw.append(0)
+              raw.extend(pixels[y * size * 4:(y + 1) * size * 4])
+
+          def chunk(tag, data):
+              return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+          ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+          idat = zlib.compress(bytes(raw), level=9)
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+          with open(f"{res_root}/mipmap-xxxhdpi/ic_launcher_foreground.png", "wb") as f:
+              f.write(png)
 
           with open(f"{res_root}/values/colors.xml", "w", encoding="utf-8") as f:
               f.write('<resources>\n    <color name="ic_launcher_background">#0B1120</color>\n</resources>\n')
@@ -79,6 +119,16 @@ jobs:
           for name in ("ic_launcher.xml", "ic_launcher_round.xml"):
               with open(f"{res_root}/mipmap-anydpi-v26/{name}", "w", encoding="utf-8") as f:
                   f.write(adaptive)
+
+          manifest = "app/src/main/AndroidManifest.xml"
+          if os.path.exists(manifest):
+              with open(manifest, "r", encoding="utf-8") as f:
+                  txt = f.read()
+              txt = re.sub(r'android:icon="[^"]+"', 'android:icon="@mipmap/ic_launcher"', txt)
+              if 'android:roundIcon=' in txt:
+                  txt = re.sub(r'android:roundIcon="[^"]+"', 'android:roundIcon="@mipmap/ic_launcher"', txt)
+              with open(manifest, "w", encoding="utf-8") as f:
+                  f.write(txt)
           EOF
 
       - name: Build debug APK
