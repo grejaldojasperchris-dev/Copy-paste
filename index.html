@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="description" content="Download FloatingCopy APK for Android. Latest release v3.2.1 and archive v1.0.0." />
+  <title>FloatingCopy — APK Releases</title>
+</head>
+<body style="font-family:sans-serif;background:#0b1120;color:#f8fafc;padding:24px;max-width:640px;margin:auto;">
+  <h1 style="color:#38bdf8;margin-bottom:6px;">FloatingCopy</h1>
+  <p id="status" style="color:#94a3b8;">Checking releases...</p>
+
+  <div id="latest-card" style="display:none;background:#1e293b;border:1px solid #38bdf8;border-radius:12px;padding:16px;margin:16px 0;">
+    <div id="latest-tag" style="font-size:18px;font-weight:bold;"></div>
+    <div id="latest-file" style="color:#cbd5e1;font-size:13px;margin:4px 0 12px;"></div>
+    <a id="latest-dl" href="#" style="display:inline-block;padding:10px 16px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none;font-weight:bold;">
+      Download Latest APK
+    </a>
+  </div>
+
+  <h2 style="font-size:16px;margin-top:24px;">All Releases</h2>
+  <ul id="release-list" style="list-style:none;padding:0;margin:0;"></ul>
+
+  <script>
+    const REPO = "grejaldojasperchris-dev/Copy-paste";
+    const autoDownload = new URLSearchParams(location.search).get("auto") === "1";
+
+    fetch(`https://api.github.com/repos/${REPO}/releases`)
+      .then(r => { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then(releases => {
+        const published = (releases || []).filter(rel => !rel.draft && !rel.prerelease);
+        const status = document.getElementById("status");
+        const list = document.getElementById("release-list");
+
+        if (!published.length) {
+          status.textContent = "No published releases found.";
+          return;
+        }
+
+        const latest = published[0];
+        const latestApk = (latest.assets || []).find(a => a.name.endsWith(".apk"));
+        status.textContent = `Latest version: ${latest.tag_name}`;
+
+        if (latestApk) {
+          document.getElementById("latest-card").style.display = "block";
+          document.getElementById("latest-tag").textContent = latest.tag_name;
+          document.getElementById("latest-file").textContent = latestApk.name;
+          const dl = document.getElementById("latest-dl");
+          dl.href = latestApk.browser_download_url;
+          dl.download = latestApk.name;
+          if (autoDownload) window.location.href = latestApk.browser_download_url;
+        }
+
+        published.forEach(rel => {
+          const apk = (rel.assets || []).find(a => a.name.endsWith(".apk"));
+          const li = document.createElement("li");
+          li.style = "background:#0f172a;border:1px solid #334155;border-radius:10px;padding:12px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;";
+          li.innerHTML = `
+            <div>
+              <strong>${rel.tag_name}</strong>
+              <div style="font-size:12px;color:#94a3b8;">${apk ? apk.name : "No APK attached"}</div>
+            </div>
+            ${apk ? `<a href="${apk.browser_download_url}" style="padding:8px 12px;background:#0f766e;color:#fff;border-radius:8px;text-decoration:none;font-size:13px;">APK</a>` : ""}
+          `;
+          list.appendChild(li);
+        });
+      })
+      .catch(err => {
+        document.getElementById("status").textContent = "Failed to load releases: " + err.message;
+      });
+  </script>
+</body>
+</html>
