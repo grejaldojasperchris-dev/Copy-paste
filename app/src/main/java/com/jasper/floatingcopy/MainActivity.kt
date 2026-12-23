@@ -39,6 +39,14 @@ object PinStorage {
         return prefs.getString(KEY_SYNC_KEY, DEFAULT_SYNC_KEY).orEmpty().ifBlank { DEFAULT_SYNC_KEY }
     }
 
+    fun setSyncKey(context: Context, key: String) {
+        val clean = key.trim().ifBlank { DEFAULT_SYNC_KEY }
+        context.getSharedPreferences(SYNC_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_SYNC_KEY, clean)
+            .apply()
+    }
+
     private fun sharedPinFile(): File {
         val docs = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
         val dir = File(docs, "FloatingCopy")
@@ -216,8 +224,50 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(btnShowBar)
 
+        val syncLabel = TextView(this).apply {
+            text = "Cloud Sync Key (survives Clear Data)"
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, dp(12), 0, dp(4))
+        }
+        root.addView(syncLabel)
+
+        val syncRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val syncInput = EditText(this).apply {
+            setText(PinStorage.getSyncKey(this@MainActivity))
+            hint = "Enter sync key..."
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            background = cardBg("#1E293B", "#475569", 10)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(8)
+            }
+        }
+        val btnSaveKey = makeBtn("SYNC", "#1D4ED8").apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            setOnClickListener {
+                val key = syncInput.text?.toString()?.trim().orEmpty()
+                PinStorage.setSyncKey(this@MainActivity, key)
+                PinStorage.fetchAndMergeFromCloud(this@MainActivity) {
+                    renderPins()
+                    val status = if (PinCloudSync.lastError.isBlank()) {
+                        "Synced key: ${PinStorage.getSyncKey(this@MainActivity)}"
+                    } else {
+                        "Sync error: ${PinCloudSync.lastError}"
+                    }
+                    Toast.makeText(this@MainActivity, status, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        syncRow.addView(syncInput)
+        syncRow.addView(btnSaveKey)
+        root.addView(syncRow)
+
         val pinLabel = TextView(this).apply {
-            text = "Pinned Words (Documents/FloatingCopy/pinned_words.json)"
+            text = "Pinned Words (Local + Cloud Sync)"
             textSize = 13f
             setTextColor(Color.parseColor("#94A3B8"))
             setPadding(0, dp(16), 0, dp(6))
@@ -246,9 +296,22 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this@MainActivity, "Type something to pin", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
-                PinStorage.addPin(this@MainActivity, txt)
+                val updated = PinStorage.addPin(this@MainActivity, txt)
                 manualPinInput.setText("")
                 renderPins()
+                val syncKey = PinStorage.getSyncKey(this@MainActivity)
+                Thread {
+                    val ok = PinCloudSync.savePins(syncKey, updated)
+                    uiHandler.post {
+                        if (!ok && PinCloudSync.lastError.isNotBlank()) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Saved local, cloud failed: ${PinCloudSync.lastError}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }.start()
             }
         }
         addRow.addView(manualPinInput)
@@ -391,7 +454,11 @@ class MainActivity : AppCompatActivity() {
         val pins = PinStorage.loadPins(this)
         if (pins.isEmpty()) {
             val empty = TextView(this).apply {
-                text = "No pinned words yet. Tap PIN on the floating bar to save one."
+                text = if (PinCloudSync.lastError.isNotBlank()) {
+                    "No pinned words yet. Cloud error: ${PinCloudSync.lastError}"
+                } else {
+                    "No pinned words yet. Tap PIN on the floating bar to save one."
+                }
                 setTextColor(Color.parseColor("#64748B"))
                 textSize = 13f
             }
