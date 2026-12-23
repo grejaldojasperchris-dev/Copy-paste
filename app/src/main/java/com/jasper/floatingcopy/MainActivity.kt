@@ -1,92 +1,421 @@
 package com.jasper.floatingcopy
 
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.Context
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
+import android.view.Gravity
+import android.view.View
+import android.view.accessibility.AccessibilityManager
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import org.json.JSONArray
+import java.io.File
+
+object PinStorage {
+    private const val PREFS_NAME = "floatingcopy_pins"
+    private const val KEY_PINS = "pins_json"
+
+    private fun sharedPinFile(): File {
+        val docs = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+        val dir = File(docs, "FloatingCopy")
+        if (!dir.exists()) dir.mkdirs()
+        return File(dir, "pinned_words.json")
+    }
+
+    fun loadPins(context: Context): MutableList<String> {
+        val out = mutableListOf<String>()
+        try {
+            val file = sharedPinFile()
+            if (file.exists()) {
+                val arr = JSONArray(file.readText())
+                for (i in 0 until arr.length()) {
+                    val item = arr.optString(i, "")
+                    if (item.isNotBlank()) out.add(item)
+                }
+                if (out.isNotEmpty()) return out
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = prefs.getString(KEY_PINS, "[]") ?: "[]"
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val item = arr.optString(i, "")
+                if (item.isNotBlank()) out.add(item)
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    fun savePins(context: Context, pins: List<String>) {
+        val arr = JSONArray()
+        pins.forEach { if (it.isNotBlank()) arr.put(it) }
+        val encoded = arr.toString()
+
+        try {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_PINS, encoded)
+                .apply()
+        } catch (_: Exception) {
+        }
+
+        try {
+            val file = sharedPinFile()
+            file.writeText(encoded)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun addPin(context: Context, text: String): MutableList<String> {
+        val clean = text.trim()
+        val pins = loadPins(context)
+        if (clean.isNotEmpty() && !pins.contains(clean)) {
+            pins.add(0, clean)
+            savePins(context, pins)
+        }
+        return pins
+    }
+}
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var statusText: TextView
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private lateinit var pinsContainer: LinearLayout
+    private var undoBanner: LinearLayout? = null
+    private var undoProgress: ProgressBar? = null
+    private var undoTimerLabel: TextView? = null
+
+    private var pendingDeletedPin: String? = null
+    private var pendingDeletedIndex: Int = 0
+    private var undoRemainingMs: Long = 0L
+    private val undoTotalMs: Long = 50_000L
+
+    private val undoTickRunnable = object : Runnable {
+        override fun run() {
+            val deleted = pendingDeletedPin ?: return
+            undoRemainingMs -= 100L
+            if (undoRemainingMs <= 0L) {
+                clearUndoBanner()
+                return
+            }
+            val pct = ((undoRemainingMs.toFloat() / undoTotalMs.toFloat()) * 1000f).toInt().coerceIn(0, 1000)
+            undoProgress?.progress = pct
+            val secs = (undoRemainingMs / 1000L) + 1L
+            undoTimerLabel?.text = "Undo delete (${secs}s)"
+            uiHandler.postDelayed(this, 100L)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#0B1120"))
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 48, 48, 48)
+            setPadding(dp(16), dp(18), dp(16), dp(28))
         }
+        scroll.addView(root)
+        setContentView(scroll)
 
-        statusText = TextView(this).apply { textSize = 14f }
-        val btnOverlayPerm = Button(this).apply { text = "1. GRANT OVERLAY PERMISSION" }
-        val btnAccessibilityPerm = Button(this).apply { text = "2. ENABLE ACCESSIBILITY SERVICE" }
-        val btnShowFloatingBar = Button(this).apply { text = "3. SHOW FLOATING BAR NOW" }
-
-        root.addView(statusText)
-        root.addView(btnOverlayPerm)
-        root.addView(btnAccessibilityPerm)
-        root.addView(btnShowFloatingBar)
-        setContentView(root)
-
-        btnOverlayPerm.setOnClickListener {
-            startActivity(
-                Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:$packageName")
-                )
-            )
+        val title = TextView(this).apply {
+            text = "FloatingCopy"
+            textSize = 22f
+            setTextColor(Color.parseColor("#38BDF8"))
+            setPadding(0, 0, 0, dp(10))
         }
+        root.addView(title)
 
-        btnAccessibilityPerm.setOnClickListener {
+        val btnOverlay = makeBtn("1. ALLOW OVERLAY PERMISSION", "#1E293B")
+        btnOverlay.setOnClickListener {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+        }
+        root.addView(btnOverlay)
+
+        val btnA11y = makeBtn("2. OPEN ACCESSIBILITY SETTINGS", "#1E293B")
+        btnA11y.setOnClickListener {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
+        root.addView(btnA11y)
 
-        btnShowFloatingBar.setOnClickListener {
+        val btnShowBar = makeBtn("3. SHOW FLOATING BAR NOW", "#2563EB")
+        btnShowBar.setOnClickListener {
             if (!Settings.canDrawOverlays(this)) {
-                Toast.makeText(this, "Grant Display Over Other Apps first.", Toast.LENGTH_SHORT).show()
-                startActivity(
-                    Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:$packageName")
-                    )
-                )
+                Toast.makeText(this, "Allow Overlay permission first", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-
-            if (!WordCopyAccessibilityService.isRunning) {
-                Toast.makeText(this, "Enable Accessibility Service first.", Toast.LENGTH_SHORT).show()
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            val enabledInSystem = isAccessibilityEnabledForApp()
+            if (!enabledInSystem && !WordCopyAccessibilityService.isRunning) {
+                Toast.makeText(this, "Turn on Accessibility first", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-
-            val intent = Intent(this, WordCopyAccessibilityService::class.java).apply {
+            // Try direct instance first, then broadcast/startService fallback
+            WordCopyAccessibilityService.requestShowBar()
+            val svcIntent = Intent(this, WordCopyAccessibilityService::class.java).apply {
                 action = WordCopyAccessibilityService.ACTION_SHOW_BAR
             }
-            startService(intent)
-            WordCopyAccessibilityService.requestShowBar()
-            Toast.makeText(this, "Floating bar opened.", Toast.LENGTH_SHORT).show()
+            try {
+                startService(svcIntent)
+            } catch (_: Exception) {
+            }
+            Toast.makeText(this, "Requesting floating bar...", Toast.LENGTH_SHORT).show()
         }
+        root.addView(btnShowBar)
 
-        refreshStatus()
+        val pinLabel = TextView(this).apply {
+            text = "Pinned Words (Documents/FloatingCopy/pinned_words.json)"
+            textSize = 13f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, dp(16), 0, dp(6))
+        }
+        root.addView(pinLabel)
+
+        val addRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        val manualPinInput = EditText(this).apply {
+            hint = "Add a word or note to pin..."
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            background = cardBg("#1E293B", "#475569", 10)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(8)
+            }
+        }
+        val btnAddPin = makeBtn("PIN", "#0F766E").apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            setOnClickListener {
+                val txt = manualPinInput.text?.toString()?.trim().orEmpty()
+                if (txt.isEmpty()) {
+                    Toast.makeText(this@MainActivity, "Type something to pin", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                PinStorage.addPin(this@MainActivity, txt)
+                manualPinInput.setText("")
+                renderPins()
+            }
+        }
+        addRow.addView(manualPinInput)
+        addRow.addView(btnAddPin)
+        root.addView(addRow)
+
+        // Undo banner with 50-second countdown
+        val banner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg("#172554", "#38BDF8", 12)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            visibility = View.GONE
+        }
+        val bannerTop = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val lbl = TextView(this).apply {
+            text = "Undo delete (50s)"
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        undoTimerLabel = lbl
+        val btnUndo = makeBtn("UNDO", "#2563EB").apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            setOnClickListener {
+                val restored = pendingDeletedPin ?: return@setOnClickListener
+                val pins = PinStorage.loadPins(this@MainActivity)
+                val idx = pendingDeletedIndex.coerceIn(0, pins.size)
+                pins.add(idx, restored)
+                PinStorage.savePins(this@MainActivity, pins)
+                clearUndoBanner()
+                renderPins()
+                Toast.makeText(this@MainActivity, "Restored pinned word", Toast.LENGTH_SHORT).show()
+            }
+        }
+        bannerTop.addView(lbl)
+        bannerTop.addView(btnUndo)
+
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000
+            progress = 1000
+            progressTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#38BDF8"))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6)).apply {
+                topMargin = dp(8)
+            }
+        }
+        undoProgress = progress
+        banner.addView(bannerTop)
+        banner.addView(progress)
+        undoBanner = banner
+        root.addView(banner)
+
+        // Big Pinned Textbox container
+        pinsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg("#0F172A", "#334155", 14)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            minimumHeight = dp(240)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        root.addView(pinsContainer)
+
+        renderPins()
     }
 
     override fun onResume() {
         super.onResume()
-        refreshStatus()
+        renderPins()
     }
 
-    private fun refreshStatus() {
-        val overlayOk = Settings.canDrawOverlays(this)
-        val serviceOk = WordCopyAccessibilityService.isRunning
-        statusText.text = buildString {
-            appendLine("Overlay: ${if (overlayOk) "READY" else "MISSING"}")
-            appendLine("Accessibility: ${if (serviceOk) "READY" else "OFF"}")
-            append("Mode: UNLIMITED (no paywall, no line cap)")
+    override fun onDestroy() {
+        uiHandler.removeCallbacks(undoTickRunnable)
+        super.onDestroy()
+    }
+
+    private fun isAccessibilityEnabledForApp(): Boolean {
+        val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+        val enabled = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+        return enabled.any { it.resolveInfo?.serviceInfo?.packageName == packageName }
+    }
+
+    private fun startUndoCountdown(deletedText: String, index: Int) {
+        uiHandler.removeCallbacks(undoTickRunnable)
+        pendingDeletedPin = deletedText
+        pendingDeletedIndex = index
+        undoRemainingMs = undoTotalMs
+        undoProgress?.progress = 1000
+        undoTimerLabel?.text = "Undo delete (50s)"
+        undoBanner?.visibility = View.VISIBLE
+        uiHandler.postDelayed(undoTickRunnable, 100L)
+    }
+
+    private fun clearUndoBanner() {
+        uiHandler.removeCallbacks(undoTickRunnable)
+        pendingDeletedPin = null
+        undoRemainingMs = 0L
+        undoBanner?.visibility = View.GONE
+    }
+
+    private fun renderPins() {
+        pinsContainer.removeAllViews()
+        val pins = PinStorage.loadPins(this)
+        if (pins.isEmpty()) {
+            val empty = TextView(this).apply {
+                text = "No pinned words yet. Tap PIN on the floating bar to save one."
+                setTextColor(Color.parseColor("#64748B"))
+                textSize = 13f
+            }
+            pinsContainer.addView(empty)
+            return
+        }
+
+        pins.forEachIndexed { idx, word ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = cardBg("#1E293B", "#38BDF8", 12)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) }
+            }
+
+            val top = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val tv = TextView(this).apply {
+                text = word
+                textSize = 14f
+                setTextColor(Color.parseColor("#F8FAFC"))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    rightMargin = dp(8)
+                }
+            }
+
+            val line = View(this).apply {
+                setBackgroundColor(Color.parseColor("#38BDF8"))
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(3)).apply {
+                    topMargin = dp(8)
+                }
+            }
+
+            var deleting = false
+            val btnDel = makeBtn("DELETE", "#DC2626").apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                setOnClickListener {
+                    if (deleting) return@setOnClickListener
+                    deleting = true
+                    val startTime = System.currentTimeMillis()
+                    val durationMs = 700L
+                    val shrinkRunnable = object : Runnable {
+                        override fun run() {
+                            val elapsed = System.currentTimeMillis() - startTime
+                            val ratio = (1f - (elapsed.toFloat() / durationMs.toFloat())).coerceIn(0f, 1f)
+                            line.layoutParams = LinearLayout.LayoutParams(
+                                (row.width * ratio).toInt().coerceAtLeast(0),
+                                dp(3)
+                            ).apply { topMargin = dp(8) }
+                            if (ratio > 0f) {
+                                uiHandler.postDelayed(this, 16L)
+                            } else {
+                                val current = PinStorage.loadPins(this@MainActivity)
+                                val actualIdx = current.indexOf(word).let { if (it >= 0) it else idx.coerceIn(0, current.size - 1) }
+                                val removed = if (current.isNotEmpty() && actualIdx in current.indices) current.removeAt(actualIdx) else word
+                                PinStorage.savePins(this@MainActivity, current)
+                                startUndoCountdown(removed, actualIdx)
+                                renderPins()
+                            }
+                        }
+                    }
+                    uiHandler.post(shrinkRunnable)
+                }
+            }
+
+            top.addView(tv)
+            top.addView(btnDel)
+            row.addView(top)
+            row.addView(line)
+            pinsContainer.addView(row)
         }
     }
+
+    private fun makeBtn(label: String, hex: String): Button = Button(this).apply {
+        text = label
+        setTextColor(Color.WHITE)
+        background = cardBg(hex, "#475569", 10)
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) }
+    }
+
+    private fun cardBg(fill: String, stroke: String, radiusDp: Int): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(radiusDp).toFloat()
+        setColor(Color.parseColor(fill))
+        setStroke(dp(1), Color.parseColor(stroke))
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 }
