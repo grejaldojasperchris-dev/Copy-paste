@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -35,12 +38,66 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Generate FloatingCopy launcher icon
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import os, struct, zlib
+
+          res_root = "app/src/main/res"
+          os.makedirs(f"{res_root}/values", exist_ok=True)
+          os.makedirs(f"{res_root}/mipmap-anydpi-v26", exist_ok=True)
+          os.makedirs(f"{res_root}/mipmap-xxxhdpi", exist_ok=True)
+
+          def make_png(path, size, rgba):
+              r, g, b, a = rgba
+              raw = bytearray()
+              row = bytes([r, g, b, a]) * size
+              for _ in range(size):
+                  raw.append(0)
+                  raw.extend(row)
+              def chunk(tag, data):
+                  return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+              ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+              idat = zlib.compress(bytes(raw), level=9)
+              png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+              with open(path, "wb") as f:
+                  f.write(png)
+
+          make_png(f"{res_root}/mipmap-xxxhdpi/ic_launcher_foreground.png", 256, (0x38, 0xBD, 0xF8, 0xFF))
+
+          with open(f"{res_root}/values/colors.xml", "w", encoding="utf-8") as f:
+              f.write('<resources>\n    <color name="ic_launcher_background">#0B1120</color>\n</resources>\n')
+
+          adaptive = (
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+              '    <background android:drawable="@color/ic_launcher_background" />\n'
+              '    <foreground android:drawable="@mipmap/ic_launcher_foreground" />\n'
+              '</adaptive-icon>\n'
+          )
+          for name in ("ic_launcher.xml", "ic_launcher_round.xml"):
+              with open(f"{res_root}/mipmap-anydpi-v26/{name}", "w", encoding="utf-8") as f:
+                  f.write(adaptive)
+          EOF
+
       - name: Build debug APK
         env:
           ANDROID_HOME: /usr/local/lib/android/sdk
         run: gradle assembleDebug --no-daemon
 
+      - name: Copy APK with clean name
+        run: cp app/build/outputs/apk/debug/app-debug.apk /tmp/FloatingCopy.apk
+
       - uses: actions/upload-artifact@v4
         with:
           name: floating-copy-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: /tmp/FloatingCopy.apk
+
+      - name: Upload direct APK to GitHub Release (on tags)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: /tmp/FloatingCopy.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
