@@ -234,8 +234,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
 
     private fun extractActiveSelectionText(): String {
         val root = rootInActiveWindow ?: return ""
-        val selected = findSelectedSlice(root)
-        return selected
+        return findSelectedSlice(root)
     }
 
     private fun findSelectedSlice(node: AccessibilityNodeInfo?): String {
@@ -341,13 +340,14 @@ class WordCopyAccessibilityService : AccessibilityService() {
                     if (target != null) {
                         val len = target.text?.length ?: 0
                         if (len > 0) {
+                            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                             val args = Bundle().apply {
                                 putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
                                 putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, len)
                             }
                             target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, args)
+                            lastSelectedText = target.text?.toString().orEmpty()
                         }
-                        target.performAction(AccessibilityNodeInfo.ACTION_SELECT_ALL)
                         target.recycle()
                         handler.postDelayed({
                             val all = extractActiveSelectionText()
@@ -511,7 +511,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(0, 0, 0, dp(8))
-              }
+            }
             val title = TextView(this).apply {
                 text = "FloatingCopy"
                 setTextColor(Color.parseColor("#38BDF8"))
