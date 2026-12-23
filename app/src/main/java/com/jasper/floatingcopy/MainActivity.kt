@@ -30,6 +30,14 @@ import java.io.File
 object PinStorage {
     private const val PREFS_NAME = "floatingcopy_pins"
     private const val KEY_PINS = "pins_json"
+    private const val SYNC_PREFS = "floatingcopy_prefs"
+    private const val KEY_SYNC_KEY = "sync_key"
+    private const val DEFAULT_SYNC_KEY = "floatingcopy_default_key"
+
+    fun getSyncKey(context: Context): String {
+        val prefs = context.getSharedPreferences(SYNC_PREFS, Context.MODE_PRIVATE)
+        return prefs.getString(KEY_SYNC_KEY, DEFAULT_SYNC_KEY).orEmpty().ifBlank { DEFAULT_SYNC_KEY }
+    }
 
     private fun sharedPinFile(): File {
         val docs = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
@@ -41,33 +49,34 @@ object PinStorage {
     fun loadPins(context: Context): MutableList<String> {
         val out = mutableListOf<String>()
         try {
-            val file = sharedPinFile()
-            if (file.exists()) {
-                val arr = JSONArray(file.readText())
-                for (i in 0 until arr.length()) {
-                    val item = arr.optString(i, "")
-                    if (item.isNotBlank()) out.add(item)
-                }
-                if (out.isNotEmpty()) return out
-            }
-        } catch (_: Exception) {
-        }
-        try {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val raw = prefs.getString(KEY_PINS, "[]") ?: "[]"
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val item = arr.optString(i, "")
-                if (item.isNotBlank()) out.add(item)
+                if (item.isNotBlank() && !out.contains(item)) out.add(item)
+            }
+            if (out.isNotEmpty()) return out
+        } catch (_: Exception) {
+        }
+        try {
+            val file = sharedPinFile()
+            if (file.exists()) {
+                val arr = JSONArray(file.readText())
+                for (i in 0 until arr.length()) {
+                    val item = arr.optString(i, "")
+                    if (item.isNotBlank() && !out.contains(item)) out.add(item)
+                }
             }
         } catch (_: Exception) {
         }
         return out
     }
 
-    fun savePins(context: Context, pins: List<String>) {
+    fun savePins(context: Context, pins: List<String>, syncCloud: Boolean = true) {
+        val cleanList = pins.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         val arr = JSONArray()
-        pins.forEach { if (it.isNotBlank()) arr.put(it) }
+        cleanList.forEach { arr.put(it) }
         val encoded = arr.toString()
 
         try {
@@ -83,16 +92,49 @@ object PinStorage {
             file.writeText(encoded)
         } catch (_: Exception) {
         }
+
+        if (syncCloud) {
+            val syncKey = getSyncKey(context)
+            Thread {
+                try {
+                    PinCloudSync.savePins(syncKey, cleanList)
+                } catch (_: Exception) {
+                }
+            }.start()
+        }
     }
 
     fun addPin(context: Context, text: String): MutableList<String> {
         val clean = text.trim()
         val pins = loadPins(context)
-        if (clean.isNotEmpty() && !pins.contains(clean)) {
+        if (clean.isNotEmpty()) {
+            pins.remove(clean)
             pins.add(0, clean)
-            savePins(context, pins)
+            if (pins.size > 50) pins.subList(50, pins.size).clear()
+            savePins(context, pins, syncCloud = true)
         }
         return pins
+    }
+
+    fun fetchAndMergeFromCloud(context: Context, onComplete: (List<String>) -> Unit) {
+        val syncKey = getSyncKey(context)
+        Thread {
+            val merged = try {
+                val remote = PinCloudSync.fetchPins(syncKey)
+                val local = loadPins(context)
+                val combined = LinkedHashSet<String>()
+                combined.addAll(remote)
+                combined.addAll(local)
+                val list = combined.toList()
+                if (remote.isNotEmpty()) {
+                    savePins(context, list, syncCloud = false)
+                }
+                list
+            } catch (_: Exception) {
+                loadPins(context)
+            }
+            Handler(Looper.getMainLooper()).post { onComplete(merged) }
+        }.start()
     }
 }
 
@@ -272,11 +314,17 @@ class MainActivity : AppCompatActivity() {
         root.addView(pinsContainer)
 
         renderPins()
+        PinStorage.fetchAndMergeFromCloud(this) {
+            renderPins()
+        }
     }
 
     override fun onResume() {
         super.onResume()
         renderPins()
+        PinStorage.fetchAndMergeFromCloud(this) {
+            renderPins()
+        }
     }
 
     override fun onDestroy() {
