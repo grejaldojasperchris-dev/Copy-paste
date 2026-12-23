@@ -12,6 +12,9 @@ import java.net.URLEncoder
 object PinCloudSync {
     private const val BASE_URL = "https://copy-paste-nu.vercel.app/api/pins"
 
+    @Volatile var lastError: String = ""
+        private set
+
     fun fetchPins(syncKey: String): List<String> {
         val encodedKey = URLEncoder.encode(syncKey, "UTF-8")
         val conn = (URL("$BASE_URL?key=$encodedKey").openConnection() as HttpURLConnection).apply {
@@ -20,10 +23,18 @@ object PinCloudSync {
             readTimeout = 8000
         }
         return try {
-            if (conn.responseCode !in 200..299) return emptyList()
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                lastError = "GET HTTP $code"
+                return emptyList()
+            }
             val body = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
             val arr = JSONObject(body).optJSONArray("pins") ?: JSONArray()
-            List(arr.length()) { i -> arr.optString(i, "") }.filter { it.isNotEmpty() }
+            lastError = ""
+            List(arr.length()) { i -> arr.optString(i, "") }.filter { it.isNotBlank() }
+        } catch (e: Exception) {
+            lastError = "GET ${e.javaClass.simpleName}: ${e.message}"
+            emptyList()
         } finally {
             conn.disconnect()
         }
@@ -43,7 +54,20 @@ object PinCloudSync {
         }.toString()
         return try {
             OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payload) }
-            conn.responseCode in 200..299
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val errBody = try {
+                    conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                } catch (_: Exception) { "" }
+                lastError = "POST HTTP $code ${errBody.take(120)}"
+                false
+            } else {
+                lastError = ""
+                true
+            }
+        } catch (e: Exception) {
+            lastError = "POST ${e.javaClass.simpleName}: ${e.message}"
+            false
         } finally {
             conn.disconnect()
         }
