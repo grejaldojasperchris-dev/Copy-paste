@@ -87,6 +87,9 @@ class WordCopyAccessibilityService : AccessibilityService() {
     companion object {
         const val ACTION_SHOW_BAR = "com.jasper.floatingcopy.ACTION_SHOW_BAR"
         const val EXTRA_PASTE_TEXT = "com.jasper.floatingcopy.EXTRA_PASTE_TEXT"
+        private const val PREFS_NAME = "floatingcopy_prefs"
+        private const val KEY_SYNC_KEY = "sync_key"
+        private const val DEFAULT_SYNC_KEY = "floatingcopy_default_key"
 
         @Volatile var isRunning: Boolean = false
             private set
@@ -115,20 +118,76 @@ class WordCopyAccessibilityService : AccessibilityService() {
 
     private var selectionGuiView: View? = null
     private var lastSelectedText: String = ""
+    private var pendingSelectionText: String = ""
 
     private var miniIconView: View? = null
     private var lastSyncedClipHash: Int = 0
+    private var lastObservedClipText: String = ""
     private var suppressNextClipSync: Boolean = false
     private var isBarFocusable: Boolean = false
+    private var isUpdatingBoxProgrammatically: Boolean = false
+
+    private val pinnedItems = mutableListOf<String>()
 
     private val hideSelectionRunnable = Runnable { removeSelectionGui() }
+    private val selectionDebounceRunnable = Runnable {
+        val candidate = pendingSelectionText
+        if (candidate.isNotEmpty()) {
+            lastSelectedText = candidate
+            showSelectionGui()
+        } else {
+            removeSelectionGui()
+        }
+    }
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         if (suppressNextClipSync) {
             suppressNextClipSync = false
             return@OnPrimaryClipChangedListener
         }
-        handler.postDelayed({ syncFromClipboard(forceReplace = false, retries = 2) }, 120L)
+        handler.removeCallbacksAndMessages("clip_poll")
+        pollClipboardForNewText(attempt = 0, maxAttempts = 6, preferClipboard = true)
+    }
+
+    private fun getSyncKey(): String {
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        return prefs.getString(KEY_SYNC_KEY, DEFAULT_SYNC_KEY).orEmpty().ifBlank { DEFAULT_SYNC_KEY }
+    }
+
+    private fun restorePinsFromCloud() {
+        val syncKey = getSyncKey()
+        Thread {
+            try {
+                val remotePins = PinCloudSync.fetchPins(syncKey)
+                if (remotePins.isNotEmpty()) {
+                    handler.post {
+                        pinnedItems.clear()
+                        pinnedItems.addAll(remotePins)
+                        if (cachedText.isEmpty()) {
+                            cachedText = remotePins.first()
+                            lastSyncedClipHash = cachedText.hashCode()
+                            barTextBox?.let { box ->
+                                isUpdatingBoxProgrammatically = true
+                                box.text?.replace(0, box.text.length, cachedText)
+                                isUpdatingBoxProgrammatically = false
+                            }
+                            countLabel?.text = "${cachedText.length} chars"
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }.start()
+    }
+
+    private fun savePinsToCloud(pins: List<String>) {
+        val syncKey = getSyncKey()
+        Thread {
+            try {
+                PinCloudSync.savePins(syncKey, pins)
+            } catch (_: Exception) {
+            }
+        }.start()
     }
 
     override fun onServiceConnected() {
@@ -142,6 +201,8 @@ class WordCopyAccessibilityService : AccessibilityService() {
             } catch (_: Exception) {
             }
         }
+        lastObservedClipText = readFullClipboardText()
+        restorePinsFromCloud()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -151,6 +212,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
         if (!incomingText.isNullOrEmpty()) {
             suppressNextClipSync = true
             lastSyncedClipHash = incomingText.hashCode()
+            lastObservedClipText = incomingText
             cachedText = incomingText
         }
         if (intent?.action == ACTION_SHOW_BAR) {
@@ -165,12 +227,21 @@ class WordCopyAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event ?: return
+        val pkg = event.packageName?.toString().orEmpty()
+        if (pkg == packageName) return
+
         when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> {
                 val selected = extractActiveSelectionText()
                 if (selected.isNotEmpty()) {
-                    lastSelectedText = selected
-                    showSelectionGui()
+                    pendingSelectionText = selected
+                    handler.removeCallbacks(selectionDebounceRunnable)
+                    handler.postDelayed(selectionDebounceRunnable, 180L)
+                } else {
+                    pendingSelectionText = ""
+                    lastSelectedText = ""
+                    handler.removeCallbacks(selectionDebounceRunnable)
+                    removeSelectionGui()
                 }
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
@@ -179,7 +250,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
                         (event.source?.contentDescription?.toString().orEmpty())
                     ).trim().lowercase()
                 if (label.contains("copy")) {
-                    handler.postDelayed({ syncFromClipboard(forceReplace = true, retries = 2) }, 140L)
+                    pollClipboardForNewText(attempt = 0, maxAttempts = 6, preferClipboard = true)
                 }
             }
         }
@@ -239,11 +310,14 @@ class WordCopyAccessibilityService : AccessibilityService() {
 
     private fun findSelectedSlice(node: AccessibilityNodeInfo?): String {
         node ?: return ""
+        val pkg = node.packageName?.toString().orEmpty()
+        if (pkg == packageName) return ""
         val start = node.textSelectionStart
         val end = node.textSelectionEnd
         val text = node.text?.toString()
         if (!text.isNullOrEmpty() && start >= 0 && end > start && end <= text.length) {
-            return text.substring(start, end)
+            val slice = text.substring(start, end)
+            if (slice.isNotBlank()) return slice
         }
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
@@ -256,6 +330,8 @@ class WordCopyAccessibilityService : AccessibilityService() {
 
     private fun findSelectableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
         node ?: return null
+        val pkg = node.packageName?.toString().orEmpty()
+        if (pkg == packageName) return null
         if (node.isFocused && (node.isEditable || !node.text.isNullOrEmpty())) return node
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
@@ -275,6 +351,9 @@ class WordCopyAccessibilityService : AccessibilityService() {
             ?: (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).also { clipboardManager = it }
         suppressNextClipSync = true
         lastSyncedClipHash = selected.hashCode()
+        lastObservedClipText = selected
+        lastSelectedText = ""
+        pendingSelectionText = ""
         try {
             cm.setPrimaryClip(ClipData.newPlainText("floatingcopy_selected", selected))
         } catch (_: Exception) {
@@ -283,6 +362,12 @@ class WordCopyAccessibilityService : AccessibilityService() {
     }
 
     private fun showSelectionGui() {
+        val currentSelection = extractActiveSelectionText().ifEmpty { pendingSelectionText }
+        if (currentSelection.isEmpty()) {
+            removeSelectionGui()
+            return
+        }
+        lastSelectedText = currentSelection
         handler.removeCallbacks(hideSelectionRunnable)
         handler.postDelayed(hideSelectionRunnable, 4500L)
         handler.post {
@@ -323,7 +408,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
                         val target = findSelectableNode(rootInActiveWindow)
                         target?.performAction(AccessibilityNodeInfo.ACTION_COPY)
                         target?.recycle()
-                        handler.postDelayed({ syncFromClipboard(forceReplace = true, retries = 2) }, 140L)
+                        pollClipboardForNewText(attempt = 0, maxAttempts = 6, preferClipboard = true)
                         removeSelectionGui()
                     }
                 }
@@ -347,18 +432,19 @@ class WordCopyAccessibilityService : AccessibilityService() {
                             }
                             target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, args)
                             lastSelectedText = target.text?.toString().orEmpty()
+                            pendingSelectionText = lastSelectedText
                         }
                         target.recycle()
-                        handler.postDelayed({
-                            val all = extractActiveSelectionText()
-                            if (all.isNotEmpty()) lastSelectedText = all
-                        }, 120L)
                     }
                 }
             }
 
             val btnClose = makeStyledButton("X", "#DC2626").apply {
-                setOnClickListener { removeSelectionGui() }
+                setOnClickListener {
+                    pendingSelectionText = ""
+                    lastSelectedText = ""
+                    removeSelectionGui()
+                }
             }
 
             pill.addView(btnCopy)
@@ -390,12 +476,14 @@ class WordCopyAccessibilityService : AccessibilityService() {
             }
             val box = barTextBox
             if (box != null) {
+                isUpdatingBoxProgrammatically = true
                 val editable = box.text
                 if (editable != null) {
                     editable.replace(0, editable.length, text)
                 } else {
                     box.setText(text, TextView.BufferType.EDITABLE)
                 }
+                isUpdatingBoxProgrammatically = false
                 countLabel?.text = "${text.length} chars"
             }
             if (showToast) {
@@ -424,24 +512,40 @@ class WordCopyAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun syncFromClipboard(forceReplace: Boolean = false, retries: Int = 0) {
-        val selected = extractActiveSelectionText()
-        if (selected.isNotEmpty()) {
-            writeSelectedToOwnClipboardAndBox(selected)
+    private fun pollClipboardForNewText(attempt: Int, maxAttempts: Int, preferClipboard: Boolean) {
+        val clipText = readFullClipboardText()
+        val hasChangedClip = clipText.isNotEmpty() &&
+            (clipText != lastObservedClipText || clipText.hashCode() != lastSyncedClipHash)
+
+        if (hasChangedClip) {
+            lastObservedClipText = clipText
+            lastSelectedText = ""
+            pendingSelectionText = ""
+            setBoxTextUncut(clipText, showToast = attempt > 0)
             return
         }
-        val text = readFullClipboardText()
-        if (text.isEmpty()) {
-            if (retries > 0) {
-                handler.postDelayed({ syncFromClipboard(forceReplace = forceReplace, retries = retries - 1) }, 180L)
-            } else if (forceReplace) {
-                Toast.makeText(this, "Nothing selected or on clipboard", Toast.LENGTH_SHORT).show()
+
+        if (attempt < maxAttempts) {
+            val delayMs = 150L + (attempt * 120L)
+            handler.postDelayed({
+                pollClipboardForNewText(attempt + 1, maxAttempts, preferClipboard)
+            }, delayMs)
+            return
+        }
+
+        if (!preferClipboard) {
+            val selected = extractActiveSelectionText()
+            if (selected.isNotEmpty()) {
+                writeSelectedToOwnClipboardAndBox(selected)
+                return
             }
-            return
         }
-        val h = text.hashCode()
-        if (!forceReplace && h == lastSyncedClipHash) return
-        setBoxTextUncut(text, showToast = forceReplace)
+
+        if (clipText.isNotEmpty()) {
+            setBoxTextUncut(clipText, showToast = true)
+        } else {
+            Toast.makeText(this, "Nothing selected or on clipboard", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun setBarFocusable(focusable: Boolean) {
@@ -470,7 +574,9 @@ class WordCopyAccessibilityService : AccessibilityService() {
             if (floatingBarView != null) {
                 val box = barTextBox
                 if (box != null && box.text?.toString() != cachedText) {
+                    isUpdatingBoxProgrammatically = true
                     box.text?.replace(0, box.text.length, cachedText)
+                    isUpdatingBoxProgrammatically = false
                 }
                 return@post
             }
@@ -566,6 +672,9 @@ class WordCopyAccessibilityService : AccessibilityService() {
                     override fun afterTextChanged(s: Editable?) {
                         val content = s?.toString().orEmpty()
                         cachedText = content
+                        if (!isUpdatingBoxProgrammatically) {
+                            lastSyncedClipHash = content.hashCode()
+                        }
                         countLabel?.text = "${content.length} chars"
                     }
                 })
@@ -600,7 +709,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
                     if (selected.isNotEmpty()) {
                         writeSelectedToOwnClipboardAndBox(selected)
                     } else {
-                        syncFromClipboard(forceReplace = true, retries = 3)
+                        pollClipboardForNewText(attempt = 0, maxAttempts = 6, preferClipboard = false)
                     }
                 }
             }
@@ -614,8 +723,13 @@ class WordCopyAccessibilityService : AccessibilityService() {
                         Toast.makeText(this@WordCopyAccessibilityService, "Box is empty", Toast.LENGTH_SHORT).show()
                         return@setOnClickListener
                     }
-                    PinStorage.addPin(this@WordCopyAccessibilityService, txt)
-                    Toast.makeText(this@WordCopyAccessibilityService, "Pinned", Toast.LENGTH_SHORT).show()
+                    pinnedItems.remove(txt)
+                    pinnedItems.add(0, txt)
+                    if (pinnedItems.size > 50) {
+                        pinnedItems.subList(50, pinnedItems.size).clear()
+                    }
+                    savePinsToCloud(pinnedItems.toList())
+                    Toast.makeText(this@WordCopyAccessibilityService, "Pinned & synced", Toast.LENGTH_SHORT).show()
                 }
             }
 
@@ -634,9 +748,12 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
                     .apply { rightMargin = dp(5) }
                 setOnClickListener {
+                    isUpdatingBoxProgrammatically = true
                     input.text?.clear()
+                    isUpdatingBoxProgrammatically = false
                     cachedText = ""
                     lastSelectedText = ""
+                    pendingSelectionText = ""
                     lastSyncedClipHash = 0
                 }
             }
@@ -791,6 +908,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
             ?: (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).also { clipboardManager = it }
         suppressNextClipSync = true
         lastSyncedClipHash = textToPaste.hashCode()
+        lastObservedClipText = textToPaste
         cm.setPrimaryClip(ClipData.newPlainText("box_paste", textToPaste))
         target.performAction(AccessibilityNodeInfo.ACTION_PASTE, Bundle())
         target.recycle()
