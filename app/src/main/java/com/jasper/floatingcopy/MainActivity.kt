@@ -6,9 +6,11 @@ import android.os.Bundle
 import android.provider.Settings
 import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import com.jasper.floatingcopy.R
 
 class MainActivity : AppCompatActivity() {
 
@@ -17,16 +19,61 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
 
-        statusText = findViewById(R.id.statusText)
-        keyInput = findViewById(R.id.proKeyInput)
+        val layoutId = resources.getIdentifier("activity_main", "layout", packageName)
+        if (layoutId != 0) {
+            setContentView(layoutId)
+            val statusId = resources.getIdentifier("statusText", "id", packageName)
+            val keyId = resources.getIdentifier("proKeyInput", "id", packageName)
+            val overlayId = resources.getIdentifier("btnOverlayPerm", "id", packageName)
+            val accId = resources.getIdentifier("btnAccessibilityPerm", "id", packageName)
+            val barId = resources.getIdentifier("btnShowFloatingBar", "id", packageName)
+            val unlockId = resources.getIdentifier("btnUnlockPro", "id", packageName)
 
-        val btnOverlayPerm = findViewById<Button>(R.id.btnOverlayPerm)
-        val btnAccessibilityPerm = findViewById<Button>(R.id.btnAccessibilityPerm)
-        val btnShowFloatingBar = findViewById<Button>(R.id.btnShowFloatingBar)
-        val btnUnlockPro = findViewById<Button>(R.id.btnUnlockPro)
+            if (statusId != 0 && keyId != 0 && overlayId != 0 && accId != 0 && barId != 0 && unlockId != 0) {
+                statusText = findViewById(statusId)
+                keyInput = findViewById(keyId)
+                bindButtons(
+                    findViewById(overlayId),
+                    findViewById(accId),
+                    findViewById(barId),
+                    findViewById(unlockId)
+                )
+                refreshStatus()
+                return
+            }
+        }
 
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 48, 48, 48)
+        }
+
+        statusText = TextView(this).apply { textSize = 14f }
+        val btnOverlayPerm = Button(this).apply { text = "1. GRANT OVERLAY PERMISSION" }
+        val btnAccessibilityPerm = Button(this).apply { text = "2. ENABLE ACCESSIBILITY SERVICE" }
+        val btnShowFloatingBar = Button(this).apply { text = "3. SHOW FLOATING BAR NOW" }
+        keyInput = EditText(this).apply { hint = "Enter Pro Key" }
+        val btnUnlockPro = Button(this).apply { text = "UNLOCK PRO" }
+
+        root.addView(statusText)
+        root.addView(btnOverlayPerm)
+        root.addView(btnAccessibilityPerm)
+        root.addView(btnShowFloatingBar)
+        root.addView(keyInput)
+        root.addView(btnUnlockPro)
+        setContentView(root)
+
+        bindButtons(btnOverlayPerm, btnAccessibilityPerm, btnShowFloatingBar, btnUnlockPro)
+        refreshStatus()
+    }
+
+    private fun bindButtons(
+        btnOverlayPerm: Button,
+        btnAccessibilityPerm: Button,
+        btnShowFloatingBar: Button,
+        btnUnlockPro: Button
+    ) {
         btnOverlayPerm.setOnClickListener {
             startActivity(
                 Intent(
@@ -76,8 +123,6 @@ class MainActivity : AppCompatActivity() {
             }
             refreshStatus()
         }
-
-        refreshStatus()
     }
 
     override fun onResume() {
@@ -86,6 +131,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshStatus() {
+        if (!::statusText.isInitialized) return
         val overlayOk = Settings.canDrawOverlays(this)
         val serviceOk = WordCopyAccessibilityService.isRunning
         val proActive = CopyBufferStore.isProUnlocked(this)
