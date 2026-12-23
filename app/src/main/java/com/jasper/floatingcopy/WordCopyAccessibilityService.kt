@@ -3,7 +3,6 @@ package com.jasper.floatingcopy
 import android.accessibilityservice.AccessibilityService
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -17,78 +16,15 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.Toast
-
-object CopyBufferStore {
-    const val FREE_LINE_LIMIT = 10_000
-    const val CHUNK_LINE_SIZE = 500
-
-    private const val PREFS_NAME = "floating_copy_prefs"
-    private const val KEY_PRO_UNLOCKED = "pro_unlocked"
-    private val VALID_KEYS = setOf("PRO-2026-JASPER", "UNLIMITED-345")
-
-    private var lines: List<String> = emptyList()
-    private var chunkIndex: Int = 0
-
-    fun isProUnlocked(context: Context): Boolean =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_PRO_UNLOCKED, false)
-
-    fun unlockPro(context: Context, key: String): Boolean {
-        if (key !in VALID_KEYS) return false
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_PRO_UNLOCKED, true).apply()
-        return true
-    }
-
-    fun storeFromClipboard(context: Context): Pair<Int, Boolean> {
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val raw = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-        if (raw.isEmpty()) {
-            lines = emptyList()
-            chunkIndex = 0
-            return 0 to false
-        }
-        val splitLines = raw.split("\n")
-        val capped = if (!isProUnlocked(context) && splitLines.size > FREE_LINE_LIMIT) {
-            lines = splitLines.take(FREE_LINE_LIMIT)
-            chunkIndex = 0
-            true
-        } else {
-            lines = splitLines
-            chunkIndex = 0
-            false
-        }
-        return lines.size to capped
-    }
-
-    fun lineCount(): Int = lines.size
-
-    fun remainingChunks(): Int {
-        if (lines.isEmpty()) return 0
-        val remaining = (lines.size - chunkIndex).coerceAtLeast(0)
-        return (remaining + CHUNK_LINE_SIZE - 1) / CHUNK_LINE_SIZE
-    }
-
-    fun nextChunk(): String? {
-        if (chunkIndex >= lines.size) return null
-        val end = (chunkIndex + CHUNK_LINE_SIZE).coerceAtMost(lines.size)
-        val chunk = lines.subList(chunkIndex, end).joinToString("\n")
-        chunkIndex = end
-        return chunk
-    }
-
-    fun resetChunks() {
-        chunkIndex = 0
-    }
-}
 
 class WordCopyAccessibilityService : AccessibilityService() {
 
     companion object {
         const val ACTION_SHOW_BAR = "com.jasper.floatingcopy.ACTION_SHOW_BAR"
+        private const val CHUNK_LINES = 1_000
 
         @Volatile var isRunning: Boolean = false
             private set
@@ -102,9 +38,15 @@ class WordCopyAccessibilityService : AccessibilityService() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var windowManager: WindowManager? = null
+
     private var floatingBarView: View? = null
-    private var statusLabel: TextView? = null
-    private var isPastingChunks = false
+    private var barTextBox: EditText? = null
+
+    private var selectionGuiView: View? = null
+    private var lastSelectedText: String = ""
+
+    private var pendingChunks: ArrayDeque<String> = ArrayDeque()
+    private var isPasting = false
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -118,65 +60,203 @@ class WordCopyAccessibilityService : AccessibilityService() {
         return START_STICKY
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        event ?: return
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED) {
+            val selected = extractSelectedText(rootInActiveWindow)
+            if (!selected.isNullOrBlank()) {
+                lastSelectedText = selected
+                showSelectionCopyGui()
+            }
+        }
+    }
+
     override fun onInterrupt() {}
 
     override fun onDestroy() {
         isRunning = false
         instance = null
+        isPasting = false
+        pendingChunks.clear()
         handler.removeCallbacksAndMessages(null)
+        removeSelectionCopyGui()
         removeFloatingBar()
         super.onDestroy()
     }
 
-    fun showFloatingBar() {
-        handler.post {
-            if (floatingBarView != null) {
-                updateBarStatus()
-                return@post
+    private fun extractSelectedText(node: AccessibilityNodeInfo?): String? {
+        node ?: return null
+        val start = node.textSelectionStart
+        val end = node.textSelectionEnd
+        val text = node.text?.toString()
+        if (!text.isNullOrEmpty() && start >= 0 && end > start && end <= text.length) {
+            val slice = text.substring(start, end)
+            node.recycle()
+            return slice
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val found = extractSelectedText(child)
+            if (found != null) {
+                child.recycle()
+                return found
             }
+            child.recycle()
+        }
+        return null
+    }
 
-            val wm = windowManager ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { windowManager = it }
-            val layoutParams = WindowManager.LayoutParams(
+    private fun showSelectionCopyGui() {
+        handler.post {
+            if (selectionGuiView != null) return@post
+            val wm = windowManager ?: return@post
+
+            val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply {
-                gravity = Gravity.TOP or Gravity.START
+                gravity = Gravity.TOP or Gravity.END
                 x = 24
+                y = 110
+            }
+
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setBackgroundColor(Color.parseColor("#F01E2430"))
+                setPadding(12, 8, 12, 8)
+            }
+
+            val btnCopy = Button(this).apply {
+                text = "COPY"
+                textSize = 11f
+                setOnClickListener {
+                    val textToSave = lastSelectedText.ifBlank { readClipboardText() }
+                    if (textToSave.isNotEmpty()) {
+                        showFloatingBar()
+                        val current = barTextBox?.text?.toString().orEmpty()
+                        val joined = if (current.isEmpty()) textToSave else "$current\n$textToSave"
+                        barTextBox?.setText(joined)
+                        Toast.makeText(
+                            this@WordCopyAccessibilityService,
+                            "Copied all (${joined.lines().size} lines).",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        Toast.makeText(this@WordCopyAccessibilityService, "Nothing selected.", Toast.LENGTH_SHORT).show()
+                    }
+                    removeSelectionCopyGui()
+                }
+            }
+
+            val btnClose = Button(this).apply {
+                text = "X"
+                textSize = 11f
+                setOnClickListener { removeSelectionCopyGui() }
+            }
+
+            box.addView(btnCopy)
+            box.addView(btnClose)
+
+            try {
+                wm.addView(box, params)
+                selectionGuiView = box
+                handler.removeCallbacks(hideSelectionRunnable)
+                handler.postDelayed(hideSelectionRunnable, 5000L)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private val hideSelectionRunnable = Runnable { removeSelectionCopyGui() }
+
+    private fun removeSelectionCopyGui() {
+        val view = selectionGuiView ?: return
+        handler.removeCallbacks(hideSelectionRunnable)
+        try { windowManager?.removeView(view) } catch (_: Exception) {}
+        finally { selectionGuiView = null }
+    }
+
+    fun showFloatingBar() {
+        handler.post {
+            if (floatingBarView != null) return@post
+
+            val wm = windowManager ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { windowManager = it }
+
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
                 y = 180
             }
 
             val container = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setBackgroundColor(Color.parseColor("#E6141820"))
-                setPadding(16, 10, 16, 10)
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(Color.parseColor("#EE141820"))
+                setPadding(16, 12, 16, 12)
             }
 
-            val tv = TextView(this).apply {
+            val input = EditText(this).apply {
+                hint = "Copied text appears here (unlimited)..."
                 setTextColor(Color.WHITE)
+                setHintTextColor(Color.LTGRAY)
                 textSize = 12f
-                setPadding(0, 0, 12, 0)
+                minLines = 2
+                maxLines = 5
+                setBackgroundColor(Color.parseColor("#262D3B"))
+                setPadding(12, 8, 12, 8)
             }
-            statusLabel = tv
+            barTextBox = input
 
-            val btnCapture = Button(this).apply {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+
+            val btnLoad = Button(this).apply {
                 text = "LOAD"
                 textSize = 11f
                 setOnClickListener {
-                    val (count, capped) = CopyBufferStore.storeFromClipboard(this@WordCopyAccessibilityService)
-                    val msg = if (capped) "Loaded ${CopyBufferStore.FREE_LINE_LIMIT} lines (Free cap hit)" else "Loaded $count lines"
-                    Toast.makeText(this@WordCopyAccessibilityService, msg, Toast.LENGTH_SHORT).show()
-                    updateBarStatus()
+                    val clip = readClipboardText()
+                    if (clip.isEmpty()) {
+                        Toast.makeText(this@WordCopyAccessibilityService, "Clipboard is empty.", Toast.LENGTH_SHORT).show()
+                    } else {
+                        input.setText(clip)
+                        Toast.makeText(
+                            this@WordCopyAccessibilityService,
+                            "Loaded ${clip.lines().size} lines (unlimited).",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }
             }
 
             val btnPaste = Button(this).apply {
-                text = "PASTE 500"
+                text = "PASTE"
                 textSize = 11f
-                setOnClickListener { startChunkedPaste() }
+                setOnClickListener {
+                    val text = input.text?.toString().orEmpty()
+                    if (text.isEmpty()) {
+                        Toast.makeText(this@WordCopyAccessibilityService, "Text box is empty.", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    startPasteUnlimited(text)
+                }
+            }
+
+            val btnClear = Button(this).apply {
+                text = "CLR"
+                textSize = 11f
+                setOnClickListener {
+                    input.setText("")
+                    Toast.makeText(this@WordCopyAccessibilityService, "Cleared.", Toast.LENGTH_SHORT).show()
+                }
             }
 
             val btnHide = Button(this).apply {
@@ -185,82 +265,91 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 setOnClickListener { removeFloatingBar() }
             }
 
-            container.addView(tv)
-            container.addView(btnCapture)
-            container.addView(btnPaste)
-            container.addView(btnHide)
+            row.addView(btnLoad)
+            row.addView(btnPaste)
+            row.addView(btnClear)
+            row.addView(btnHide)
 
-            var initialX = 0
+            container.addView(input)
+            container.addView(row)
+
             var initialY = 0
-            var touchX = 0f
             var touchY = 0f
-            container.setOnTouchListener { _, event ->
+            row.setOnTouchListener { _, event ->
                 when (event.action) {
                     MotionEvent.ACTION_DOWN -> {
-                        initialX = layoutParams.x; initialY = layoutParams.y
-                        touchX = event.rawX; touchY = event.rawY; true
+                        initialY = params.y
+                        touchY = event.rawY
+                        true
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        layoutParams.x = initialX + (event.rawX - touchX).toInt()
-                        layoutParams.y = initialY + (event.rawY - touchY).toInt()
-                        wm.updateViewLayout(container, layoutParams); true
+                        params.y = (initialY + (event.rawY - touchY).toInt()).coerceAtLeast(0)
+                        wm.updateViewLayout(container, params)
+                        true
                     }
                     else -> false
                 }
             }
 
             try {
-                wm.addView(container, layoutParams)
+                wm.addView(container, params)
                 floatingBarView = container
-                updateBarStatus()
             } catch (e: Exception) {
                 Toast.makeText(this, "Overlay failed: ${e.message}", Toast.LENGTH_SHORT).show()
             }
         }
     }
 
-    private fun removeFloatingBar() {
-        val view = floatingBarView ?: return
-        try { windowManager?.removeView(view) } catch (_: Exception) {}
-        finally { floatingBarView = null; statusLabel = null }
-    }
-
-    private fun updateBarStatus() {
-        statusLabel?.text = "L:${CopyBufferStore.lineCount()} | C:${CopyBufferStore.remainingChunks()}"
-    }
-
-    private fun startChunkedPaste() {
-        if (isPastingChunks) return
-        if (CopyBufferStore.remainingChunks() == 0) {
-            Toast.makeText(this, "No buffered chunks left. Tap LOAD.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        isPastingChunks = true
-        pasteNextChunkStep()
-    }
-
-    private fun pasteNextChunkStep() {
-        val chunk = CopyBufferStore.nextChunk() ?: run {
-            isPastingChunks = false; updateBarStatus()
-            Toast.makeText(this, "Chunked paste complete.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val target = findFocusedEditableNode(rootInActiveWindow) ?: run {
-            CopyBufferStore.resetChunks(); isPastingChunks = false
-            Toast.makeText(this, "Focus a text box first.", Toast.LENGTH_SHORT).show()
-            return
-        }
+    private fun readClipboardText(): String {
         val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("chunk", chunk))
+        return cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+    }
+
+    private fun startPasteUnlimited(text: String) {
+        if (isPasting) return
+        val allLines = text.split("\n")
+        pendingChunks.clear()
+        var i = 0
+        while (i < allLines.size) {
+            val end = (i + CHUNK_LINES).coerceAtMost(allLines.size)
+            pendingChunks.addLast(allLines.subList(i, end).joinToString("\n"))
+            i = end
+        }
+        isPasting = true
+        pasteNextPendingChunk()
+    }
+
+    private fun pasteNextPendingChunk() {
+        val chunk = pendingChunks.removeFirstOrNull()
+        if (chunk == null) {
+            isPasting = false
+            Toast.makeText(this, "Pasted all.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val target = findFocusedEditableNode(rootInActiveWindow)
+        if (target == null) {
+            pendingChunks.clear()
+            isPasting = false
+            Toast.makeText(this, "Tap inside a text box first.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("paste", chunk))
         target.performAction(AccessibilityNodeInfo.ACTION_PASTE, Bundle())
         target.recycle()
-        updateBarStatus()
-        if (CopyBufferStore.remainingChunks() > 0) handler.postDelayed({ pasteNextChunkStep() }, 180L)
-        else isPastingChunks = false
+
+        if (pendingChunks.isNotEmpty()) {
+            handler.postDelayed({ pasteNextPendingChunk() }, 180L)
+        } else {
+            isPasting = false
+            Toast.makeText(this, "Pasted all.", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun findFocusedEditableNode(root: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        if (root == null) return null
+        root ?: return null
         if (root.isFocused && root.isEditable) return root
         for (i in 0 until root.childCount) {
             val child = root.getChild(i) ?: continue
@@ -272,5 +361,14 @@ class WordCopyAccessibilityService : AccessibilityService() {
             child.recycle()
         }
         return null
+    }
+
+    private fun removeFloatingBar() {
+        val view = floatingBarView ?: return
+        try { windowManager?.removeView(view) } catch (_: Exception) {}
+        finally {
+            floatingBarView = null
+            barTextBox = null
+        }
     }
 }
