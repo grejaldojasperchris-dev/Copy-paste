@@ -113,10 +113,15 @@ class WordCopyAccessibilityService : AccessibilityService() {
     private var cachedText: String = ""
     private var isExpandedBox: Boolean = false
 
+    private var selectionGuiView: View? = null
+    private var lastSelectedText: String = ""
+
     private var miniIconView: View? = null
     private var lastSyncedClipHash: Int = 0
     private var suppressNextClipSync: Boolean = false
     private var isBarFocusable: Boolean = false
+
+    private val hideSelectionRunnable = Runnable { removeSelectionGui() }
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         if (suppressNextClipSync) {
@@ -160,19 +165,29 @@ class WordCopyAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event ?: return
-        if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
-            val label = (
-                event.text?.joinToString(" ").orEmpty() + " " +
-                    (event.source?.contentDescription?.toString().orEmpty())
-                ).trim().lowercase()
-            if (label.contains("copy")) {
-                handler.postDelayed({ syncFromClipboard(forceReplace = true, retries = 2) }, 160L)
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> {
+                val selected = extractActiveSelectionText()
+                if (selected.isNotEmpty()) {
+                    lastSelectedText = selected
+                    showSelectionGui()
+                }
+            }
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                val label = (
+                    event.text?.joinToString(" ").orEmpty() + " " +
+                        (event.source?.contentDescription?.toString().orEmpty())
+                    ).trim().lowercase()
+                if (label.contains("copy")) {
+                    handler.postDelayed({ syncFromClipboard(forceReplace = true, retries = 2) }, 140L)
+                }
             }
         }
     }
 
     override fun onInterrupt() {
         setBarFocusable(false)
+        removeSelectionGui()
     }
 
     override fun onDestroy() {
@@ -183,6 +198,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
         } catch (_: Exception) {
         }
         handler.removeCallbacksAndMessages(null)
+        removeSelectionGui()
         removeMiniIcon()
         removeFloatingBar()
         super.onDestroy()
@@ -216,6 +232,154 @@ class WordCopyAccessibilityService : AccessibilityService() {
         minimumHeight = dp(34)
     }
 
+    private fun extractActiveSelectionText(): String {
+        val root = rootInActiveWindow ?: return ""
+        val selected = findSelectedSlice(root)
+        return selected
+    }
+
+    private fun findSelectedSlice(node: AccessibilityNodeInfo?): String {
+        node ?: return ""
+        val start = node.textSelectionStart
+        val end = node.textSelectionEnd
+        val text = node.text?.toString()
+        if (!text.isNullOrEmpty() && start >= 0 && end > start && end <= text.length) {
+            return text.substring(start, end)
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val slice = findSelectedSlice(child)
+            child.recycle()
+            if (slice.isNotEmpty()) return slice
+        }
+        return ""
+    }
+
+    private fun findSelectableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        node ?: return null
+        if (node.isFocused && (node.isEditable || !node.text.isNullOrEmpty())) return node
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val found = findSelectableNode(child)
+            if (found != null) {
+                if (child != found) child.recycle()
+                return found
+            }
+            child.recycle()
+        }
+        return null
+    }
+
+    private fun writeSelectedToOwnClipboardAndBox(selected: String) {
+        if (selected.isEmpty()) return
+        val cm = clipboardManager
+            ?: (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).also { clipboardManager = it }
+        suppressNextClipSync = true
+        lastSyncedClipHash = selected.hashCode()
+        try {
+            cm.setPrimaryClip(ClipData.newPlainText("floatingcopy_selected", selected))
+        } catch (_: Exception) {
+        }
+        setBoxTextUncut(selected, showToast = true)
+    }
+
+    private fun showSelectionGui() {
+        handler.removeCallbacks(hideSelectionRunnable)
+        handler.postDelayed(hideSelectionRunnable, 4500L)
+        handler.post {
+            if (selectionGuiView != null) return@post
+            val wm = windowManager ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { windowManager = it }
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                y = dp(56)
+            }
+
+            val pill = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = makeRoundedCard("#F20F172A", "#38BDF8", 16, 1)
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                elevation = dp(14).toFloat()
+            }
+
+            val btnCopy = makeStyledButton("COPY", "#2563EB").apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(6) }
+                setOnClickListener {
+                    val freshSelection = extractActiveSelectionText().ifEmpty { lastSelectedText }
+                    if (freshSelection.isNotEmpty()) {
+                        writeSelectedToOwnClipboardAndBox(freshSelection)
+                        removeSelectionGui()
+                    } else {
+                        val target = findSelectableNode(rootInActiveWindow)
+                        target?.performAction(AccessibilityNodeInfo.ACTION_COPY)
+                        target?.recycle()
+                        handler.postDelayed({ syncFromClipboard(forceReplace = true, retries = 2) }, 140L)
+                        removeSelectionGui()
+                    }
+                }
+            }
+
+            val btnSelectAll = makeStyledButton("SELECT ALL", "#0F766E").apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(6) }
+                setOnClickListener {
+                    val root = rootInActiveWindow
+                    val target = findSelectableNode(root)
+                    if (target != null) {
+                        val len = target.text?.length ?: 0
+                        if (len > 0) {
+                            val args = Bundle().apply {
+                                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, len)
+                            }
+                            target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, args)
+                        }
+                        target.performAction(AccessibilityNodeInfo.ACTION_SELECT_ALL)
+                        target.recycle()
+                        handler.postDelayed({
+                            val all = extractActiveSelectionText()
+                            if (all.isNotEmpty()) lastSelectedText = all
+                        }, 120L)
+                    }
+                }
+            }
+
+            val btnClose = makeStyledButton("X", "#DC2626").apply {
+                setOnClickListener { removeSelectionGui() }
+            }
+
+            pill.addView(btnCopy)
+            pill.addView(btnSelectAll)
+            pill.addView(btnClose)
+
+            try {
+                wm.addView(pill, params)
+                selectionGuiView = pill
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun removeSelectionGui() {
+        handler.removeCallbacks(hideSelectionRunnable)
+        val view = selectionGuiView ?: return
+        try { windowManager?.removeView(view) } catch (_: Exception) {}
+        finally { selectionGuiView = null }
+    }
+
     private fun setBoxTextUncut(text: String, showToast: Boolean) {
         cachedText = text
         lastSyncedClipHash = text.hashCode()
@@ -235,7 +399,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 countLabel?.text = "${text.length} chars"
             }
             if (showToast) {
-                Toast.makeText(this, "Loaded ${text.length} chars", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Copied ${text.length} chars", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -261,12 +425,17 @@ class WordCopyAccessibilityService : AccessibilityService() {
     }
 
     private fun syncFromClipboard(forceReplace: Boolean = false, retries: Int = 0) {
+        val selected = extractActiveSelectionText()
+        if (selected.isNotEmpty()) {
+            writeSelectedToOwnClipboardAndBox(selected)
+            return
+        }
         val text = readFullClipboardText()
         if (text.isEmpty()) {
             if (retries > 0) {
                 handler.postDelayed({ syncFromClipboard(forceReplace = forceReplace, retries = retries - 1) }, 180L)
             } else if (forceReplace) {
-                Toast.makeText(this, "Clipboard is empty or blocked", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Nothing selected or on clipboard", Toast.LENGTH_SHORT).show()
             }
             return
         }
@@ -342,7 +511,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(0, 0, 0, dp(8))
-            }
+              }
             val title = TextView(this).apply {
                 text = "FloatingCopy"
                 setTextColor(Color.parseColor("#38BDF8"))
@@ -364,7 +533,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
             header.addView(btnExpand)
 
             val input = EditText(this).apply {
-                hint = "Tap COPY to pull full clipboard text with zero cuts..."
+                hint = "Selected text appears here with zero cuts..."
                 setText(cachedText, TextView.BufferType.EDITABLE)
                 setTextColor(Color.parseColor("#F8FAFC"))
                 setHintTextColor(Color.parseColor("#64748B"))
@@ -427,7 +596,12 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
                     .apply { rightMargin = dp(5) }
                 setOnClickListener {
-                    syncFromClipboard(forceReplace = true, retries = 3)
+                    val selected = extractActiveSelectionText().ifEmpty { lastSelectedText }
+                    if (selected.isNotEmpty()) {
+                        writeSelectedToOwnClipboardAndBox(selected)
+                    } else {
+                        syncFromClipboard(forceReplace = true, retries = 3)
+                    }
                 }
             }
 
@@ -462,6 +636,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 setOnClickListener {
                     input.text?.clear()
                     cachedText = ""
+                    lastSelectedText = ""
                     lastSyncedClipHash = 0
                 }
             }
@@ -486,16 +661,17 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 setOnClickListener {
                     setBarFocusable(false)
                     cachedText = input.text?.toString().orEmpty()
-               removeFloatingBar()
+                    removeFloatingBar()
                     showMiniIcon()
                 }
             }
 
-            val btnHide = makeStyledButton("X", "#DC2626")
-
-            btnHide.setOnClickListener {
-                removeFloatingBar()
-                removeMiniIcon()
+            val btnHide = makeStyledButton("X", "#DC2626").apply {
+                setOnClickListener {
+                    removeFloatingBar()
+                    removeSelectionGui()
+                    removeMiniIcon()
+                }
             }
 
             row.addView(btnCopy)
@@ -591,7 +767,11 @@ class WordCopyAccessibilityService : AccessibilityService() {
     }
 
     private fun pasteFromBox(textToPaste: String) {
-        val target = findFocusedEditableNode(rootInActiveWindow) ?: return
+        val target = findSelectableNode(rootInActiveWindow) ?: return
+        if (!target.isEditable) {
+            target.recycle()
+            return
+        }
         val existing = target.text?.toString().orEmpty()
         val combined = if (existing.isEmpty() || existing == target.hintText?.toString()) {
             textToPaste
@@ -614,21 +794,6 @@ class WordCopyAccessibilityService : AccessibilityService() {
         cm.setPrimaryClip(ClipData.newPlainText("box_paste", textToPaste))
         target.performAction(AccessibilityNodeInfo.ACTION_PASTE, Bundle())
         target.recycle()
-    }
-
-    private fun findFocusedEditableNode(root: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        root ?: return null
-        if (root.isFocused && root.isEditable) return root
-        for (i in 0 until root.childCount) {
-            val child = root.getChild(i) ?: continue
-            val found = findFocusedEditableNode(child)
-            if (found != null) {
-                if (child != found) child.recycle()
-                return found
-            }
-            child.recycle()
-        }
-        return null
     }
 
     private fun removeFloatingBar() {
