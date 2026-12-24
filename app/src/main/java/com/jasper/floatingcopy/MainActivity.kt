@@ -13,6 +13,8 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.accessibility.AccessibilityManager
@@ -28,9 +30,9 @@ import org.json.JSONArray
 import java.io.File
 
 object PinStorage {
-    private const val PREFS_NAME = "floatingcopy_pins"
+    const val PREFS_NAME = "floatingcopy_pins"
     private const val KEY_PINS = "pins_json"
-    private const val SYNC_PREFS = "floatingcopy_prefs"
+    const val SYNC_PREFS = "floatingcopy_prefs"
     private const val KEY_SYNC_KEY = "sync_key"
     private const val DEFAULT_SYNC_KEY = "floatingcopy_default_key"
 
@@ -157,7 +159,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingDeletedPin: String? = null
     private var pendingDeletedIndex: Int = 0
     private var undoRemainingMs: Long = 0L
-    private val undoTotalMs: Long = 50_000L
+    private val undoTotalMs: Long = 20_000L
 
     private val undoTickRunnable = object : Runnable {
         override fun run() {
@@ -224,72 +226,51 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(btnShowBar)
 
-        val syncLabel = TextView(this).apply {
-            text = "Cloud Sync Key (survives Clear Data)"
-            textSize = 12f
-            setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, dp(12), 0, dp(4))
+        val btnClearApp = makeBtn("CLEAR (RESET APP, KEEP PINS)", "#7F1D1D")
+        btnClearApp.setOnClickListener {
+            clearAppDataKeepingPins()
         }
-        root.addView(syncLabel)
-
-        val syncRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        val syncInput = EditText(this).apply {
-            setText(PinStorage.getSyncKey(this@MainActivity))
-            hint = "Enter sync key..."
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#64748B"))
-            background = cardBg("#1E293B", "#475569", 10)
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = dp(8)
-            }
-        }
-        val btnSaveKey = makeBtn("SYNC", "#1D4ED8").apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-            setOnClickListener {
-                val key = syncInput.text?.toString()?.trim().orEmpty()
-                PinStorage.setSyncKey(this@MainActivity, key)
-                PinStorage.fetchAndMergeFromCloud(this@MainActivity) {
-                    renderPins()
-                    val status = if (PinCloudSync.lastError.isBlank()) {
-                        "Synced key: ${PinStorage.getSyncKey(this@MainActivity)}"
-                    } else {
-                        "Sync error: ${PinCloudSync.lastError}"
-                    }
-                    Toast.makeText(this@MainActivity, status, Toast.LENGTH_LONG).show()
-                }
-            }
-        }
-        syncRow.addView(syncInput)
-        syncRow.addView(btnSaveKey)
-        root.addView(syncRow)
+        root.addView(btnClearApp)
 
         val pinLabel = TextView(this).apply {
             text = "Pinned Words (Local + Cloud Sync)"
             textSize = 13f
             setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, dp(16), 0, dp(6))
+            setPadding(0, dp(14), 0, dp(6))
         }
         root.addView(pinLabel)
 
-        val addRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, dp(8))
+        // Full-width Pin box with PIN button only shown at bottom inside the box when typing
+        val pinBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg("#1E293B", "#475569", 12)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
         }
+
         val manualPinInput = EditText(this).apply {
             hint = "Add a word or note to pin..."
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#64748B"))
-            background = cardBg("#1E293B", "#475569", 10)
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = dp(8)
-            }
+            background = null
+            minLines = 3
+            gravity = Gravity.TOP or Gravity.START
+            setPadding(dp(4), dp(2), dp(4), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
         }
+
         val btnAddPin = makeBtn("PIN", "#0F766E").apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
             setOnClickListener {
                 val txt = manualPinInput.text?.toString()?.trim().orEmpty()
                 if (txt.isEmpty()) {
@@ -298,6 +279,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 val updated = PinStorage.addPin(this@MainActivity, txt)
                 manualPinInput.setText("")
+                visibility = View.GONE
                 renderPins()
                 val syncKey = PinStorage.getSyncKey(this@MainActivity)
                 Thread {
@@ -314,9 +296,18 @@ class MainActivity : AppCompatActivity() {
                 }.start()
             }
         }
-        addRow.addView(manualPinInput)
-        addRow.addView(btnAddPin)
-        root.addView(addRow)
+
+        manualPinInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                btnAddPin.visibility = if (!s.isNullOrBlank()) View.VISIBLE else View.GONE
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        pinBox.addView(manualPinInput)
+        pinBox.addView(btnAddPin)
+        root.addView(pinBox)
 
         val banner = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -329,7 +320,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         val lbl = TextView(this).apply {
-            text = "Undo delete (50s)"
+            text = "Undo delete (20s)"
             setTextColor(Color.WHITE)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
@@ -395,6 +386,52 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun clearAppDataKeepingPins() {
+        try {
+            // Backup pins & sync key first
+            val savedPins = PinStorage.loadPins(this)
+            val savedSyncKey = PinStorage.getSyncKey(this)
+
+            // Clear undo state
+            clearUndoBanner()
+
+            // Clear cache directories
+            try { cacheDir?.deleteRecursively() } catch (_: Exception) {}
+            try { externalCacheDir?.deleteRecursively() } catch (_: Exception) {}
+
+            // Clear all other SharedPreferences files except pins & sync key
+            val prefsDir = File(applicationInfo.dataDir, "shared_prefs")
+            if (prefsDir.exists() && prefsDir.isDirectory) {
+                prefsDir.listFiles()?.forEach { file ->
+                    val name = file.nameWithoutExtension
+                    if (name != PinStorage.PREFS_NAME && name != PinStorage.SYNC_PREFS) {
+                        getSharedPreferences(name, Context.MODE_PRIVATE).edit().clear().apply()
+                    }
+                }
+            }
+
+            // Ensure pins & sync key stay intact
+            PinStorage.setSyncKey(this, savedSyncKey)
+            PinStorage.savePins(this, savedPins, syncCloud = false)
+
+            // Clear active clipboard
+            try {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("", ""))
+            } catch (_: Exception) {}
+
+            Toast.makeText(this, "App cleared & reset. Pinned words kept!", Toast.LENGTH_SHORT).show()
+
+            // Restart MainActivity cleanly
+            val restart = Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            }
+            startActivity(restart)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Clear error: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun launchFloatingBarWithText(textToPaste: String?) {
         if (textToPaste != null) {
             WordCopyAccessibilityService.requestShowBarWithText(textToPaste)
@@ -426,9 +463,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isAccessibilityEnabledForApp(): Boolean {
-        val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
-        val enabled = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-        return enabled.any { it.resolveInfo?.serviceInfo?.packageName == packageName }
+        // 1. Check AccessibilityManager
+        try {
+            val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+            val enabled = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+            if (enabled.any { it.resolveInfo?.serviceInfo?.packageName == packageName }) {
+                return true
+            }
+        } catch (_: Exception) {
+        }
+        // 2. Fallback check in Settings.Secure (prevents false "Turn on Accessibility" glitch)
+        try {
+            val a11yEnabled = Settings.Secure.getInt(contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0)
+            if (a11yEnabled == 1) {
+                val services = Settings.Secure.getString(
+                    contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                ).orEmpty()
+                if (services.contains(packageName, ignoreCase = true)) {
+                    return true
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return false
     }
 
     private fun startUndoCountdown(deletedText: String, index: Int) {
@@ -437,7 +495,7 @@ class MainActivity : AppCompatActivity() {
         pendingDeletedIndex = index
         undoRemainingMs = undoTotalMs
         undoProgress?.progress = 1000
-        undoTimerLabel?.text = "Undo delete (50s)"
+        undoTimerLabel?.text = "Undo delete (20s)"
         undoBanner?.visibility = View.VISIBLE
         uiHandler.postDelayed(undoTickRunnable, 100L)
     }
@@ -477,9 +535,10 @@ class MainActivity : AppCompatActivity() {
                 ).apply { bottomMargin = dp(8) }
             }
 
+            // Gravity.TOP keeps COPY and DELETE anchored at the upper part for long text
             val top = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+                gravity = Gravity.TOP
             }
             val tv = TextView(this).apply {
                 text = word
@@ -492,7 +551,7 @@ class MainActivity : AppCompatActivity() {
 
             val actions = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+                gravity = Gravity.TOP
             }
 
             val btnCopy = makeBtn("COPY", "#2563EB").apply {
