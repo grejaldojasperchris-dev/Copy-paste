@@ -1,6 +1,8 @@
 package com.jasper.floatingcopy
 
 import android.accessibilityservice.AccessibilityService
+import android.app.SearchManager
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -87,6 +89,8 @@ class WordCopyAccessibilityService : AccessibilityService() {
     companion object {
         const val ACTION_SHOW_BAR = "com.jasper.floatingcopy.ACTION_SHOW_BAR"
         const val EXTRA_PASTE_TEXT = "com.jasper.floatingcopy.EXTRA_PASTE_TEXT"
+        const val ACTION_HISTORY_ITEM_ADDED = "com.jasper.floatingcopy.ACTION_HISTORY_ITEM_ADDED"
+        const val EXTRA_HISTORY_TEXT = "com.jasper.floatingcopy.EXTRA_HISTORY_TEXT"
 
         @Volatile var isRunning: Boolean = false
             private set
@@ -343,7 +347,66 @@ class WordCopyAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun writeSelectedToOwnClipboardAndBox(selected: String) {
+    private fun deleteSelectedNodeText(): String {
+        val target = findSelectableNode(rootInActiveWindow) ?: return ""
+        val raw = target.text?.toString().orEmpty()
+        val start = target.textSelectionStart
+        val end = target.textSelectionEnd
+        if (!target.isEditable || start < 0 || end <= start || end > raw.length) {
+            target.recycle()
+            return ""
+        }
+        val removed = raw.substring(start, end)
+        val remaining = raw.substring(0, start) + raw.substring(end)
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, remaining)
+        }
+        val ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        target.recycle()
+        return if (ok) removed else ""
+    }
+
+    private fun openInOfficialGoogleApp(query: String) {
+        val clean = query.trim()
+        if (clean.isEmpty()) return
+        val appIntent = Intent(Intent.ACTION_WEB_SEARCH).apply {
+            setPackage("com.google.android.googlequicksearchhub")
+            putExtra(SearchManager.QUERY, clean)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            startActivity(appIntent)
+            return
+        } catch (_: ActivityNotFoundException) {
+        }
+        val fallbackApp = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(clean))).apply {
+            setPackage("com.google.android.googlequicksearchhub")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            startActivity(fallbackApp)
+            return
+        } catch (_: ActivityNotFoundException) {
+        }
+        startActivity(
+            Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(clean)))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }
+
+    private fun notifyHistoryItemAdded(text: String) {
+        if (text.isBlank()) return
+        val broadcast = Intent(ACTION_HISTORY_ITEM_ADDED).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_HISTORY_TEXT, text)
+        }
+        try {
+            sendBroadcast(broadcast)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun writeSelectedToOwnClipboardAndBox(selected: String, addToHistory: Boolean = true) {
         if (selected.isEmpty()) return
         val cm = clipboardManager
             ?: (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).also { clipboardManager = it }
@@ -357,6 +420,9 @@ class WordCopyAccessibilityService : AccessibilityService() {
         } catch (_: Exception) {
         }
         setBoxTextUncut(selected, showToast = true)
+        if (addToHistory) {
+            notifyHistoryItemAdded(selected)
+        }
     }
 
     private fun showSelectionGui() {
@@ -384,6 +450,10 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 y = dp(56)
             }
 
+            val pillScroll = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+            }
+
             val pill = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -396,11 +466,11 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { rightMargin = dp(6) }
+                ).apply { rightMargin = dp(5) }
                 setOnClickListener {
                     val freshSelection = extractActiveSelectionText().ifEmpty { lastSelectedText }
                     if (freshSelection.isNotEmpty()) {
-                        writeSelectedToOwnClipboardAndBox(freshSelection)
+                        writeSelectedToOwnClipboardAndBox(freshSelection, addToHistory = true)
                         removeSelectionGui()
                     } else {
                         val target = findSelectableNode(rootInActiveWindow)
@@ -417,7 +487,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { rightMargin = dp(6) }
+                ).apply { rightMargin = dp(5) }
                 setOnClickListener {
                     val root = rootInActiveWindow
                     val target = findSelectableNode(root)
@@ -438,6 +508,51 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 }
             }
 
+            val btnDelete = makeStyledButton("DEL", "#991B1B").apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(5) }
+                setOnClickListener {
+                    val removed = deleteSelectedNodeText()
+                    pendingSelectionText = ""
+                    lastSelectedText = ""
+                    removeSelectionGui()
+                    if (removed.isNotEmpty()) {
+                        Toast.makeText(this@WordCopyAccessibilityService, "Deleted selection", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+
+            val btnCut = makeStyledButton("CUT", "#B45309").apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(5) }
+                setOnClickListener {
+                    val removed = deleteSelectedNodeText()
+                    val textToMove = removed.ifEmpty { extractActiveSelectionText().ifEmpty { lastSelectedText } }
+                    if (textToMove.isNotEmpty()) {
+                        writeSelectedToOwnClipboardAndBox(textToMove, addToHistory = true)
+                    }
+                    removeSelectionGui()
+                }
+            }
+
+            val btnWeb = makeStyledButton("WEB", "#0369A1").apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(5) }
+                setOnClickListener {
+                    val query = extractActiveSelectionText().ifEmpty { lastSelectedText }
+                    removeSelectionGui()
+                    if (query.isNotEmpty()) {
+                        openInOfficialGoogleApp(query)
+                    }
+                }
+            }
+
             val btnClose = makeStyledButton("X", "#DC2626").apply {
                 setOnClickListener {
                     pendingSelectionText = ""
@@ -448,11 +563,15 @@ class WordCopyAccessibilityService : AccessibilityService() {
 
             pill.addView(btnCopy)
             pill.addView(btnSelectAll)
+            pill.addView(btnDelete)
+            pill.addView(btnCut)
+            pill.addView(btnWeb)
             pill.addView(btnClose)
+            pillScroll.addView(pill)
 
             try {
-                wm.addView(pill, params)
-                selectionGuiView = pill
+                wm.addView(pillScroll, params)
+                selectionGuiView = pillScroll
             } catch (_: Exception) {
             }
         }
@@ -521,6 +640,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
             lastSelectedText = ""
             pendingSelectionText = ""
             setBoxTextUncut(clipText, showToast = attempt > 0)
+            notifyHistoryItemAdded(clipText)
             return
         }
 
@@ -535,13 +655,14 @@ class WordCopyAccessibilityService : AccessibilityService() {
         if (!preferClipboard) {
             val selected = extractActiveSelectionText()
             if (selected.isNotEmpty()) {
-                writeSelectedToOwnClipboardAndBox(selected)
+                writeSelectedToOwnClipboardAndBox(selected, addToHistory = true)
                 return
             }
         }
 
         if (clipText.isNotEmpty()) {
             setBoxTextUncut(clipText, showToast = true)
+            notifyHistoryItemAdded(clipText)
         } else {
             Toast.makeText(this, "Nothing selected or on clipboard", Toast.LENGTH_SHORT).show()
         }
@@ -706,9 +827,14 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 setOnClickListener {
                     val selected = extractActiveSelectionText().ifEmpty { lastSelectedText }
                     if (selected.isNotEmpty()) {
-                        writeSelectedToOwnClipboardAndBox(selected)
+                        writeSelectedToOwnClipboardAndBox(selected, addToHistory = true)
                     } else {
-                        pollClipboardForNewText(attempt = 0, maxAttempts = 6, preferClipboard = false)
+                        val boxText = input.text?.toString().orEmpty()
+                        if (boxText.isNotEmpty()) {
+                            writeSelectedToOwnClipboardAndBox(boxText, addToHistory = true)
+                        } else {
+                            pollClipboardForNewText(attempt = 0, maxAttempts = 6, preferClipboard = false)
+                        }
                     }
                 }
             }
@@ -775,10 +901,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
                     val query = input.text?.toString()?.trim().orEmpty()
                     if (query.isEmpty()) return@setOnClickListener
                     setBarFocusable(false)
-                    val url = "https://www.google.com/search?q=" + Uri.encode(query)
-                    startActivity(
-                        Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    )
+                    openInOfficialGoogleApp(query)
                 }
             }
 
