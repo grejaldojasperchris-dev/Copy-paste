@@ -11,6 +11,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -33,9 +34,11 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.abs
+import kotlin.math.hypot
 
 class ClipboardIconView(context: Context) : View(context) {
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -84,6 +87,168 @@ class ClipboardIconView(context: Context) : View(context) {
     }
 }
 
+class CustomBlueSelectorOverlay(
+    context: Context,
+    private val onCopySelectedText: (String) -> Unit,
+    private val onClose: () -> Unit
+) : View(context) {
+
+    private data class TextSpan(val text: String, val rect: Rect)
+
+    private val spans = mutableListOf<TextSpan>()
+    private var activeIndex: Int = -1
+    private var selectionRect: RectF? = null
+    private var dragMode: Int = 0 // 0 = none, 1 = left handle, 2 = right handle, 3 = move
+    private val handleRadiusPx: Float = 26f * resources.displayMetrics.density
+
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(95, 56, 189, 248)
+        style = Paint.Style.FILL
+    }
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#38BDF8")
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+    }
+    private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#0284C7")
+        style = Paint.Style.FILL
+    }
+
+    fun setTextSpans(root: AccessibilityNodeInfo?) {
+        spans.clear()
+        collectSpans(root)
+        activeIndex = -1
+        selectionRect = null
+        invalidate()
+    }
+
+    private fun collectSpans(node: AccessibilityNodeInfo?) {
+        node ?: return
+        if (node.packageName?.toString() == context.packageName) return
+        val txt = node.text?.toString().orEmpty()
+        if (txt.isNotBlank()) {
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            if (r.width() > 0 && r.height() > 0) {
+                spans.add(TextSpan(txt, r))
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            collectSpans(child)
+            child.recycle()
+        }
+    }
+
+    fun selectWordAt(x: Float, y: Float): Boolean {
+        val ix = x.toInt()
+        val iy = y.toInt()
+        val hit = spans.indexOfFirst { it.rect.contains(ix, iy) }
+        if (hit < 0) {
+            activeIndex = -1
+            selectionRect = null
+            invalidate()
+            return false
+        }
+        activeIndex = hit
+        val r = spans[hit].rect
+        val approxWidth = (r.width() * 0.35f).coerceIn(80f, r.width().toFloat())
+        val startLeft = (x - approxWidth / 2f).coerceIn(
+            r.left.toFloat(),
+            (r.right - approxWidth).coerceAtLeast(r.left.toFloat())
+        )
+        selectionRect = RectF(
+            startLeft,
+            r.top.toFloat(),
+            (startLeft + approxWidth).coerceAtMost(r.right.toFloat()),
+            r.bottom.toFloat()
+        )
+        invalidate()
+        return true
+    }
+
+    fun getSelectedText(): String {
+        val idx = activeIndex
+        val sel = selectionRect ?: return ""
+        if (idx !in spans.indices) return ""
+        val span = spans[idx]
+        val full = span.text
+        val r = span.rect
+        if (r.width() <= 0 || full.isEmpty()) return full
+        val startRatio = ((sel.left - r.left) / r.width().toFloat()).coerceIn(0f, 1f)
+        val endRatio = ((sel.right - r.left) / r.width().toFloat()).coerceIn(startRatio, 1f)
+        val startIdx = (startRatio * full.length).toInt().coerceIn(0, full.length)
+        val endIdx = (endRatio * full.length).toInt().coerceIn(startIdx, full.length)
+        return if (endIdx > startIdx) full.substring(startIdx, endIdx) else full
+    }
+
+    fun copyCurrentSelection() {
+        val txt = getSelectedText()
+        if (txt.isNotBlank()) onCopySelectedText(txt)
+    }
+
+    fun closeOverlay() {
+        activeIndex = -1
+        selectionRect = null
+        invalidate()
+        onClose()
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val sel = selectionRect
+        val bounds = activeIndex.takeIf { it in spans.indices }?.let { spans[it].rect }
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (sel != null && bounds != null) {
+                    val leftDist = hypot(event.x - sel.left, event.y - sel.centerY())
+                    val rightDist = hypot(event.x - sel.right, event.y - sel.centerY())
+                    dragMode = when {
+                        leftDist <= handleRadiusPx -> 1
+                        rightDist <= handleRadiusPx -> 2
+                        sel.contains(event.x, event.y) -> 3
+                        else -> 0
+                    }
+                    if (dragMode != 0) return true
+                }
+                return selectWordAt(event.x, event.y)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (sel == null || bounds == null || dragMode == 0) return false
+                when (dragMode) {
+                    1 -> sel.left = event.x.coerceIn(bounds.left.toFloat(), sel.right - 24f)
+                    2 -> sel.right = event.x.coerceIn(sel.left + 24f, bounds.right.toFloat())
+                    3 -> {
+                        val w = sel.width()
+                        val nl = (event.x - w / 2f).coerceIn(
+                            bounds.left.toFloat(),
+                            (bounds.right - w).coerceAtLeast(bounds.left.toFloat())
+                        )
+                        sel.left = nl
+                        sel.right = nl + w
+                    }
+                }
+                invalidate()
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                dragMode = 0
+                return sel != null
+            }
+        }
+        return false
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val sel = selectionRect ?: return
+        canvas.drawRect(sel, fillPaint)
+        canvas.drawRect(sel, borderPaint)
+        canvas.drawCircle(sel.left, sel.centerY(), handleRadiusPx * 0.45f, handlePaint)
+        canvas.drawCircle(sel.right, sel.centerY(), handleRadiusPx * 0.45f, handlePaint)
+    }
+}
+
 class WordCopyAccessibilityService : AccessibilityService() {
 
     companion object {
@@ -118,6 +283,8 @@ class WordCopyAccessibilityService : AccessibilityService() {
     private var isExpandedBox: Boolean = false
 
     private var selectionGuiView: View? = null
+    private var blueSelectorOverlay: CustomBlueSelectorOverlay? = null
+    private var selectorActionBarView: View? = null
     private var lastSelectedText: String = ""
     private var pendingSelectionText: String = ""
 
@@ -130,8 +297,21 @@ class WordCopyAccessibilityService : AccessibilityService() {
 
     private val pinnedItems = mutableListOf<String>()
 
+    // Memory-only copied history (does not survive Clear Data or Factory Reset)
+    private val sessionHistory = mutableListOf<String>()
+    private var historySectionView: LinearLayout? = null
+    private var historyListContainer: LinearLayout? = null
+    private var historyUndoRow: LinearLayout? = null
+    private var historyUndoLabel: TextView? = null
+    private var historyUndoLine: View? = null
+    private var pendingRemovedHistory: String? = null
+    private var pendingRemovedHistoryIndex: Int = 0
+    private var historyUndoDeadlineMs: Long = 0L
+    private val historyUndoDurationMs: Long = 10_000L
+
     private val hideSelectionRunnable = Runnable { removeSelectionGui() }
     private val selectionDebounceRunnable = Runnable {
+        if (blueSelectorOverlay != null) return@Runnable
         val candidate = pendingSelectionText
         if (candidate.isNotEmpty()) {
             lastSelectedText = candidate
@@ -142,6 +322,25 @@ class WordCopyAccessibilityService : AccessibilityService() {
     }
     private val clipPollRunnable = Runnable {
         pollClipboardForNewText(attempt = 0, maxAttempts = 6, preferClipboard = true)
+    }
+
+    private val historyUndoRunnable = object : Runnable {
+        override fun run() {
+            val removed = pendingRemovedHistory ?: return
+            val remaining = historyUndoDeadlineMs - System.currentTimeMillis()
+            if (remaining <= 0L) {
+                clearHistoryUndo()
+                return
+            }
+            val ratio = (remaining.toFloat() / historyUndoDurationMs.toFloat()).coerceIn(0f, 1f)
+            val secs = (remaining / 1000L) + 1L
+            historyUndoLabel?.text = "Undo (${secs}s): ${removed.take(18)}"
+            historyUndoLine?.layoutParams = LinearLayout.LayoutParams(
+                ((historySectionView?.width ?: dp(240)) * ratio).toInt().coerceAtLeast(0),
+                dp(2)
+            ).apply { topMargin = dp(4) }
+            handler.postDelayed(this, 100L)
+        }
     }
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
@@ -229,7 +428,12 @@ class WordCopyAccessibilityService : AccessibilityService() {
         if (pkg == packageName) return
 
         when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                blueSelectorOverlay?.setTextSpans(rootInActiveWindow)
+            }
             AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> {
+                if (blueSelectorOverlay != null) return
                 val selected = extractActiveSelectionText()
                 if (selected.isNotEmpty()) {
                     pendingSelectionText = selected
@@ -258,6 +462,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
     override fun onInterrupt() {
         setBarFocusable(false)
         removeSelectionGui()
+        removeBlueSelectorOverlay()
     }
 
     override fun onDestroy() {
@@ -270,7 +475,9 @@ class WordCopyAccessibilityService : AccessibilityService() {
         handler.removeCallbacks(clipPollRunnable)
         handler.removeCallbacks(selectionDebounceRunnable)
         handler.removeCallbacks(hideSelectionRunnable)
+        handler.removeCallbacks(historyUndoRunnable)
         handler.removeCallbacksAndMessages(null)
+        removeBlueSelectorOverlay()
         removeSelectionGui()
         removeMiniIcon()
         removeFloatingBar()
@@ -379,7 +586,10 @@ class WordCopyAccessibilityService : AccessibilityService() {
             return
         } catch (_: ActivityNotFoundException) {
         }
-        val fallbackApp = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(clean))).apply {
+        val fallbackApp = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("https://www.google.com/search?q=" + Uri.encode(clean))
+        ).apply {
             setPackage("com.google.android.googlequicksearchhub")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -406,6 +616,23 @@ class WordCopyAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun recordSessionHistory(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        sessionHistory.remove(clean)
+        sessionHistory.add(0, clean)
+        if (sessionHistory.size > 30) sessionHistory.subList(30, sessionHistory.size).clear()
+        notifyHistoryItemAdded(clean)
+        handler.post { renderFloatingHistorySection() }
+    }
+
+    private fun clearHistoryUndo() {
+        handler.removeCallbacks(historyUndoRunnable)
+        pendingRemovedHistory = null
+        historyUndoDeadlineMs = 0L
+        historyUndoRow?.visibility = View.GONE
+    }
+
     private fun writeSelectedToOwnClipboardAndBox(selected: String, addToHistory: Boolean = true) {
         if (selected.isEmpty()) return
         val cm = clipboardManager
@@ -421,11 +648,105 @@ class WordCopyAccessibilityService : AccessibilityService() {
         }
         setBoxTextUncut(selected, showToast = true)
         if (addToHistory) {
-            notifyHistoryItemAdded(selected)
+            recordSessionHistory(selected)
+        }
+    }
+
+    private fun showBlueSelectorOverlay() {
+        handler.post {
+            if (blueSelectorOverlay != null) return@post
+            removeSelectionGui()
+            val wm = windowManager ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { windowManager = it }
+
+            val overlay = CustomBlueSelectorOverlay(
+                context = this,
+                onCopySelectedText = { selected ->
+                    writeSelectedToOwnClipboardAndBox(selected, addToHistory = true)
+                    removeBlueSelectorOverlay()
+                },
+                onClose = {
+                    removeBlueSelectorOverlay()
+                }
+            )
+            overlay.setTextSpans(rootInActiveWindow)
+
+            val overlayParams = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            )
+
+            val barParams = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                y = dp(56)
+            }
+
+            val bar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = makeRoundedCard("#F20F172A", "#38BDF8", 16, 1)
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                elevation = dp(16).toFloat()
+            }
+
+            val btnCopy = makeStyledButton("COPY", "#2563EB").apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(6) }
+                setOnClickListener {
+                    overlay.copyCurrentSelection()
+                }
+            }
+
+            val btnDone = makeStyledButton("X", "#DC2626").apply {
+                setOnClickListener {
+                    overlay.closeOverlay()
+                }
+            }
+
+            bar.addView(btnCopy)
+            bar.addView(btnDone)
+
+            try {
+                wm.addView(overlay, overlayParams)
+                wm.addView(bar, barParams)
+                blueSelectorOverlay = overlay
+                selectorActionBarView = bar
+                Toast.makeText(this, "Hold any word to highlight with blue block", Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {
+                removeBlueSelectorOverlay()
+            }
+        }
+    }
+
+    private fun removeBlueSelectorOverlay() {
+        val bar = selectorActionBarView
+        selectorActionBarView = null
+        if (bar != null) {
+            try { windowManager?.removeView(bar) } catch (_: Exception) {}
+        }
+        val overlay = blueSelectorOverlay
+        blueSelectorOverlay = null
+        if (overlay != null) {
+            try { windowManager?.removeView(overlay) } catch (_: Exception) {}
         }
     }
 
     private fun showSelectionGui() {
+        if (blueSelectorOverlay != null) return
         val currentSelection = extractActiveSelectionText().ifEmpty { pendingSelectionText }
         if (currentSelection.isEmpty()) {
             removeSelectionGui()
@@ -640,7 +961,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
             lastSelectedText = ""
             pendingSelectionText = ""
             setBoxTextUncut(clipText, showToast = attempt > 0)
-            notifyHistoryItemAdded(clipText)
+            recordSessionHistory(clipText)
             return
         }
 
@@ -662,7 +983,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
 
         if (clipText.isNotEmpty()) {
             setBoxTextUncut(clipText, showToast = true)
-            notifyHistoryItemAdded(clipText)
+            recordSessionHistory(clipText)
         } else {
             Toast.makeText(this, "Nothing selected or on clipboard", Toast.LENGTH_SHORT).show()
         }
@@ -688,6 +1009,223 @@ class WordCopyAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun buildFloatingHistorySection(): LinearLayout {
+        val section = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = makeRoundedCard("#0F172A", "#334155", 12, 1)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+
+        val header = TextView(this).apply {
+            text = "Copied History (Session Only)"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, 0, 0, dp(4))
+        }
+        section.addView(header)
+
+        val undoRow = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = makeRoundedCard("#172554", "#38BDF8", 8, 1)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+        }
+        val undoTop = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val undoLbl = TextView(this).apply {
+            text = "Undo (10s)"
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnUndo = makeStyledButton("UNDO", "#2563EB").apply {
+            setOnClickListener {
+                val restored = pendingRemovedHistory ?: return@setOnClickListener
+                val idx = pendingRemovedHistoryIndex.coerceIn(0, sessionHistory.size)
+                sessionHistory.add(idx, restored)
+                clearHistoryUndo()
+                renderFloatingHistorySection()
+            }
+        }
+        val undoLine = View(this).apply {
+            setBackgroundColor(Color.parseColor("#38BDF8"))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(2)).apply {
+                topMargin = dp(4)
+            }
+        }
+        undoTop.addView(undoLbl)
+        undoTop.addView(btnUndo)
+        undoRow.addView(undoTop)
+        undoRow.addView(undoLine)
+        historyUndoRow = undoRow
+        historyUndoLabel = undoLbl
+        historyUndoLine = undoLine
+        section.addView(undoRow)
+
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(150)
+            )
+        }
+        val listContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        historyListContainer = listContainer
+        scroll.addView(listContainer)
+        section.addView(scroll)
+
+        historySectionView = section
+        renderFloatingHistorySection()
+        return section
+    }
+
+    private fun renderFloatingHistorySection() {
+        val container = historyListContainer ?: return
+        container.removeAllViews()
+        if (sessionHistory.isEmpty()) {
+            val empty = TextView(this).apply {
+                text = "Copied items appear here..."
+                textSize = 11.5f
+                setTextColor(Color.parseColor("#64748B"))
+            }
+            container.addView(empty)
+            return
+        }
+
+        sessionHistory.forEachIndexed { idx, original ->
+            val itemBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = makeRoundedCard("#1E293B", "#475569", 10, 1)
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(6) }
+            }
+
+            val top = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.TOP
+            }
+
+            val editor = EditText(this).apply {
+                setText(original)
+                textSize = 12f
+                setTextColor(Color.parseColor("#F8FAFC"))
+                background = null
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { rightMargin = dp(6) }
+                setOnTouchListener { v, event ->
+                    if (event.action == MotionEvent.ACTION_DOWN) {
+                        setBarFocusable(true)
+                        v.post {
+                            v.requestFocus()
+                            val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+                            imm.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT)
+                        }
+                    }
+                    false
+                }
+            }
+
+            val btnCopyChange = makeStyledButton("COPY CHANGE", "#0F766E").apply {
+                visibility = View.GONE
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(4) }
+                setOnClickListener {
+                    val updated = editor.text?.toString()?.trim().orEmpty()
+                    if (updated.isEmpty()) return@setOnClickListener
+                    val pos = sessionHistory.indexOf(original).let { if (it >= 0) it else idx }
+                    if (pos in sessionHistory.indices) sessionHistory[pos] = updated
+                    writeSelectedToOwnClipboardAndBox(updated, addToHistory = false)
+                    renderFloatingHistorySection()
+                }
+            }
+
+            editor.setOnFocusChangeListener { _, hasFocus ->
+                btnCopyChange.visibility = if (hasFocus) View.VISIBLE else View.GONE
+                if (!hasFocus && editor.text?.toString() != original) {
+                    editor.setText(original)
+                }
+            }
+
+            val btnCopy = makeStyledButton("COPY", "#2563EB").apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(4) }
+                setOnClickListener {
+                    writeSelectedToOwnClipboardAndBox(original, addToHistory = false)
+                }
+            }
+
+            val shrinkLine = View(this).apply {
+                setBackgroundColor(Color.parseColor("#38BDF8"))
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(2)).apply {
+                    topMargin = dp(4)
+                }
+            }
+
+            var deleting = false
+            val btnDelete = makeStyledButton("DELETE", "#DC2626").apply {
+                setOnClickListener {
+                    if (deleting) return@setOnClickListener
+                    deleting = true
+                    val start = System.currentTimeMillis()
+                    val duration = 500L
+                    val anim = object : Runnable {
+                        override fun run() {
+                            val ratio = (1f - ((System.currentTimeMillis() - start).toFloat() / duration)).coerceIn(0f, 1f)
+                            shrinkLine.layoutParams = LinearLayout.LayoutParams(
+                                (itemBox.width * ratio).toInt().coerceAtLeast(0),
+                                dp(2)
+                            ).apply { topMargin = dp(4) }
+                            if (ratio > 0f) {
+                                handler.postDelayed(this, 16L)
+                            } else {
+                                val actualIdx = sessionHistory.indexOf(original)
+                                    .let { if (it >= 0) it else idx.coerceIn(0, sessionHistory.size - 1) }
+                                val removed = if (sessionHistory.isNotEmpty() && actualIdx in sessionHistory.indices) {
+                                    sessionHistory.removeAt(actualIdx)
+                                } else original
+                                pendingRemovedHistory = removed
+                                pendingRemovedHistoryIndex = actualIdx
+                                historyUndoDeadlineMs = System.currentTimeMillis() + historyUndoDurationMs
+                                historyUndoRow?.visibility = View.VISIBLE
+                                handler.removeCallbacks(historyUndoRunnable)
+                                handler.post(historyUndoRunnable)
+                                renderFloatingHistorySection()
+                            }
+                        }
+                    }
+                    handler.post(anim)
+                }
+            }
+
+            top.addView(editor)
+            top.addView(btnCopy)
+            top.addView(btnDelete)
+            itemBox.addView(top)
+            itemBox.addView(btnCopyChange)
+            itemBox.addView(shrinkLine)
+            container.addView(itemBox)
+        }
+    }
+
     fun showFloatingBar() {
         handler.post {
             removeMiniIcon()
@@ -698,6 +1236,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
                     box.text?.replace(0, box.text.length, cachedText)
                     isUpdatingBoxProgrammatically = false
                 }
+                renderFloatingHistorySection()
                 return@post
             }
             val wm = windowManager ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { windowManager = it }
@@ -821,6 +1360,15 @@ class WordCopyAccessibilityService : AccessibilityService() {
                 gravity = Gravity.CENTER_VERTICAL
             }
 
+            val btnSelect = makeStyledButton("SELECT", "#0284C7").apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                    .apply { rightMargin = dp(5) }
+                setOnClickListener {
+                    setBarFocusable(false)
+                    showBlueSelectorOverlay()
+                }
+            }
+
             val btnCopy = makeStyledButton("COPY", "#2563EB").apply {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
                     .apply { rightMargin = dp(5) }
@@ -918,12 +1466,14 @@ class WordCopyAccessibilityService : AccessibilityService() {
 
             val btnHide = makeStyledButton("X", "#DC2626").apply {
                 setOnClickListener {
+                    removeBlueSelectorOverlay()
                     removeFloatingBar()
                     removeSelectionGui()
                     removeMiniIcon()
                 }
             }
 
+            row.addView(btnSelect)
             row.addView(btnCopy)
             row.addView(btnPin)
             row.addView(btnPaste)
@@ -936,6 +1486,7 @@ class WordCopyAccessibilityService : AccessibilityService() {
             card.addView(header)
             card.addView(input)
             card.addView(rowScroll)
+            card.addView(buildFloatingHistorySection())
             outer.addView(card)
 
             var initialY = 0
@@ -1056,6 +1607,11 @@ class WordCopyAccessibilityService : AccessibilityService() {
             floatingBarParams = null
             barTextBox = null
             countLabel = null
+            historySectionView = null
+            historyListContainer = null
+            historyUndoRow = null
+            historyUndoLabel = null
+            historyUndoLine = null
             isBarFocusable = false
             isExpandedBox = false
         }
